@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>LaneBox Control Plane</title>
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("lanebox_color_scheme_v1");
+        if (saved === "dark" || saved === "light") {
+          var meta = document.querySelector('meta[name="color-scheme"]');
+          if (meta) meta.setAttribute("content", saved);
+        }
+      } catch (e) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="/assets/styles/tokens.css">
+  <link rel="stylesheet" href="/assets/styles/app.css">
+</head>
+<body>
+  <div class="container">
+    <header class="topbar">
+      <div class="brand">
+        <h1>LaneBox</h1>
+        <span id="project-pill" class="meta-pill">loading...</span>
+        <span id="header-pill" class="meta-pill">X-Lane-Tag</span>
+      </div>
+      <div class="controls">
+        <input id="token-input" class="input" type="password" placeholder="API Token (Bearer / lbt_...)" aria-label="API Token">
+        <button id="save-token-btn" class="btn" type="button">Connect</button>
+        <button id="refresh-btn" class="btn primary" type="button">Refresh</button>
+        <button id="theme-toggle-btn" class="btn" type="button" title="Toggle Dark / Light theme">Theme</button>
+      </div>
+    </header>
+
+    <div id="status-banner" class="alert" hidden></div>
+
+    <section class="panel" aria-labelledby="overview-title">
+      <div class="panel-head">
+        <h2 id="overview-title">Environment Overview</h2>
+        <span id="operator-pill" class="badge">anonymous</span>
+      </div>
+      <div id="overview-cards" class="stat-grid"></div>
+    </section>
+
+    <section class="panel" aria-labelledby="lanes-title">
+      <div class="panel-head">
+        <h2 id="lanes-title">Swimlanes (by Tag)</h2>
+        <span id="lanes-count" class="badge">0</span>
+      </div>
+      <div id="lanes-grid" class="lanes-grid"></div>
+    </section>
+
+    <section class="panel" aria-labelledby="backend-title">
+      <div class="panel-head">
+        <h2 id="backend-title">Backend Instances & Default JVM Xmx</h2>
+        <span id="backend-count" class="badge">0</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Service</th>
+              <th>Lane Tag</th>
+              <th>Status</th>
+              <th>Xmx</th>
+              <th>Branch / Commit</th>
+              <th>Expires</th>
+            </tr>
+          </thead>
+          <tbody id="backend-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel" aria-labelledby="audit-title">
+      <div class="panel-head">
+        <h2 id="audit-title">Recent Audit Logs</h2>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Time</th>
+              <th>Operator</th>
+              <th>Action</th>
+              <th>Target</th>
+              <th>Tag</th>
+              <th>Detail</th>
+            </tr>
+          </thead>
+          <tbody id="audit-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+  </div>
+
+  <script src="/assets/js/theme.js"></script>
+  <script src="/assets/js/app.js"></script>
+</body>
+</html>

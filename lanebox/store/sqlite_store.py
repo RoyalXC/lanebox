@@ -1,0 +1,339 @@
+"""SQLite WAL state store for jobs, audit logs, personal tokens, notification dedup, and job runs."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import hashlib
+from pathlib import Path
+import secrets
+import sqlite3
+import threading
+from typing import Any
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+class SQLiteStore:
+    """Thread-safe SQLite WAL persistence backend."""
+
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = db_path
+        self._lock = threading.Lock()
+        self.init_db()
+
+    def _connect(self) -> sqlite3.Connection:
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self.db_path), timeout=10.0, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA busy_timeout=5000")
+        return conn
+
+    def init_db(self) -> None:
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.executescript(
+                    """
+                    CREATE TABLE IF NOT EXISTS jobs (
+                        job_id TEXT PRIMARY KEY,
+                        kind TEXT NOT NULL DEFAULT '',
+                        service TEXT NOT NULL DEFAULT '',
+                        branch TEXT NOT NULL DEFAULT '',
+                        tag TEXT NOT NULL DEFAULT '',
+                        node_id TEXT NOT NULL DEFAULT '',
+                        operator TEXT NOT NULL DEFAULT '',
+                        status TEXT NOT NULL DEFAULT 'queued',
+                        stage TEXT NOT NULL DEFAULT '',
+                        commit_sha TEXT NOT NULL DEFAULT '',
+                        failure_summary TEXT NOT NULL DEFAULT '',
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    );
+
+                    CREATE TABLE IF NOT EXISTS audit_logs (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        ts TEXT NOT NULL,
+                        operator TEXT NOT NULL,
+                        action TEXT NOT NULL,
+                        target TEXT NOT NULL DEFAULT '',
+                        tag TEXT NOT NULL DEFAULT '',
+                        node_id TEXT NOT NULL DEFAULT '',
+                        result TEXT NOT NULL DEFAULT 'succeeded',
+                        detail TEXT NOT NULL DEFAULT '',
+                        auth_source TEXT NOT NULL DEFAULT 'local'
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_logs(id DESC);
+
+                    CREATE TABLE IF NOT EXISTS personal_tokens (
+                        token_id TEXT PRIMARY KEY,
+                        operator TEXT NOT NULL,
+                        label TEXT NOT NULL DEFAULT '',
+                        token_prefix TEXT NOT NULL,
+                        token_hash TEXT NOT NULL UNIQUE,
+                        created_at TEXT NOT NULL,
+                        revoked_at TEXT NOT NULL DEFAULT '',
+                        last_used_at TEXT NOT NULL DEFAULT ''
+                    );
+
+                    CREATE TABLE IF NOT EXISTS notify_dedup (
+                        dedup_key TEXT PRIMARY KEY,
+                        sent_at TEXT NOT NULL,
+                        detail TEXT NOT NULL DEFAULT ''
+                    );
+
+                    CREATE TABLE IF NOT EXISTS xxl_executors (
+                        service TEXT NOT NULL,
+                        tag TEXT NOT NULL,
+                        host TEXT NOT NULL DEFAULT '',
+                        port INTEGER NOT NULL DEFAULT 0,
+                        appname TEXT NOT NULL DEFAULT '',
+                        last_seen_at TEXT NOT NULL DEFAULT '',
+                        PRIMARY KEY (service, tag)
+                    );
+
+                    CREATE TABLE IF NOT EXISTS xxl_job_runs (
+                        run_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        service TEXT NOT NULL,
+                        tag TEXT NOT NULL,
+                        handler TEXT NOT NULL,
+                        log_id INTEGER NOT NULL,
+                        status TEXT NOT NULL DEFAULT 'running',
+                        params TEXT NOT NULL DEFAULT '',
+                        operator TEXT NOT NULL DEFAULT '',
+                        handle_code INTEGER NOT NULL DEFAULT 0,
+                        handle_msg TEXT NOT NULL DEFAULT '',
+                        started_at TEXT NOT NULL,
+                        finished_at TEXT NOT NULL DEFAULT ''
+                    );
+                    """
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+    def record_audit(
+        self,
+        operator: str,
+        action: str,
+        *,
+        target: str = "",
+        tag: str = "",
+        node_id: str = "",
+        result: str = "succeeded",
+        detail: str = "",
+        auth_source: str = "local",
+    ) -> int:
+        ts = now_iso()
+        with self._lock:
+            conn = self._connect()
+            try:
+                cur = conn.execute(
+                    """
+                    INSERT INTO audit_logs (ts, operator, action, target, tag, node_id, result, detail, auth_source)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (ts, operator, action, target, tag, node_id, result, detail[:500], auth_source),
+                )
+                conn.commit()
+                return int(cur.lastrowid or 0)
+            finally:
+                conn.close()
+
+    def list_audit(self, limit: int = 50) -> list[dict[str, Any]]:
+        lim = max(1, min(200, int(limit)))
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute("SELECT * FROM audit_logs ORDER BY id DESC LIMIT ?", (lim,)).fetchall()
+            finally:
+                conn.close()
+        return [dict(r) for r in rows]
+
+    @staticmethod
+    def _hash_token(plaintext: str) -> str:
+        return hashlib.sha256(plaintext.encode("utf-8")).hexdigest()
+
+    def create_personal_token(self, operator: str, label: str = "") -> dict[str, Any]:
+        """Issue a new personal token; returns plaintext once alongside metadata."""
+        token_id = secrets.token_hex(8)
+        raw_secret = "lbt_" + secrets.token_urlsafe(24)
+        token_hash = self._hash_token(raw_secret)
+        created_at = now_iso()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO personal_tokens (token_id, operator, label, token_prefix, token_hash, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (token_id, operator, label[:80], raw_secret[:10], token_hash, created_at),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+        return {
+            "token_id": token_id,
+            "operator": operator,
+            "label": label[:80],
+            "token_prefix": raw_secret[:10],
+            "token": raw_secret,
+            "created_at": created_at,
+        }
+
+    def verify_personal_token(self, plaintext: str) -> dict[str, Any] | None:
+        token_hash = self._hash_token(plaintext)
+        now = now_iso()
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT * FROM personal_tokens WHERE token_hash = ? AND revoked_at = ''",
+                    (token_hash,),
+                ).fetchone()
+                if not row:
+                    return None
+                conn.execute(
+                    "UPDATE personal_tokens SET last_used_at = ? WHERE token_id = ?",
+                    (now, row["token_id"]),
+                )
+                conn.commit()
+                return {k: row[k] for k in ("token_id", "operator", "label", "token_prefix", "created_at")}
+            finally:
+                conn.close()
+
+    def revoke_personal_token(self, token_id: str) -> bool:
+        now = now_iso()
+        with self._lock:
+            conn = self._connect()
+            try:
+                cur = conn.execute(
+                    "UPDATE personal_tokens SET revoked_at = ? WHERE token_id = ? AND revoked_at = ''",
+                    (now, token_id),
+                )
+                conn.commit()
+                return int(cur.rowcount or 0) > 0
+            finally:
+                conn.close()
+
+    def should_send_notification(self, dedup_key: str, cooldown_sec: int = 0) -> bool:
+        key = dedup_key.strip()
+        if not key:
+            return True
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute("SELECT sent_at FROM notify_dedup WHERE dedup_key = ?", (key,)).fetchone()
+            finally:
+                conn.close()
+        if not row or not row["sent_at"]:
+            return True
+        if cooldown_sec <= 0:
+            return False
+        sent_dt = datetime.fromisoformat(str(row["sent_at"]))
+        if sent_dt.tzinfo is None:
+            sent_dt = sent_dt.replace(tzinfo=timezone.utc)
+        elapsed = (datetime.now(timezone.utc) - sent_dt).total_seconds()
+        return elapsed >= cooldown_sec
+
+    def mark_notification_sent(self, dedup_key: str, detail: str = "") -> None:
+        key = dedup_key.strip()
+        if not key:
+            return
+        ts = now_iso()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO notify_dedup (dedup_key, sent_at, detail)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(dedup_key) DO UPDATE SET sent_at = excluded.sent_at, detail = excluded.detail
+                    """,
+                    (key, ts, detail[:240]),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+    def clear_notification_dedup_prefix(self, prefix: str) -> int:
+        clean = prefix.strip()
+        if not clean:
+            return 0
+        with self._lock:
+            conn = self._connect()
+            try:
+                cur = conn.execute("DELETE FROM notify_dedup WHERE dedup_key LIKE ?", (f"{clean}%",))
+                conn.commit()
+                return int(cur.rowcount or 0)
+            finally:
+                conn.close()
+
+    def upsert_xxl_executor(self, service: str, tag: str, host: str, port: int, appname: str = "") -> None:
+        ts = now_iso()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO xxl_executors (service, tag, host, port, appname, last_seen_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(service, tag) DO UPDATE SET
+                        host = excluded.host,
+                        port = excluded.port,
+                        appname = excluded.appname,
+                        last_seen_at = excluded.last_seen_at
+                    """,
+                    (service, tag, host, int(port), appname, ts),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+    def get_xxl_executor(self, service: str, tag: str) -> dict[str, Any] | None:
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT * FROM xxl_executors WHERE service = ? AND tag = ?",
+                    (service, tag),
+                ).fetchone()
+            finally:
+                conn.close()
+        return dict(row) if row else None
+
+    def create_xxl_job_run(self, service: str, tag: str, handler: str, log_id: int, params: str = "", operator: str = "") -> dict[str, Any]:
+        ts = now_iso()
+        with self._lock:
+            conn = self._connect()
+            try:
+                cur = conn.execute(
+                    """
+                    INSERT INTO xxl_job_runs (service, tag, handler, log_id, status, params, operator, started_at)
+                    VALUES (?, ?, ?, ?, 'running', ?, ?, ?)
+                    """,
+                    (service, tag, handler, int(log_id), params, operator, ts),
+                )
+                conn.commit()
+                row = conn.execute("SELECT * FROM xxl_job_runs WHERE run_id = ?", (int(cur.lastrowid),)).fetchone()
+            finally:
+                conn.close()
+        assert row is not None
+        return dict(row)
+
+    def list_xxl_job_runs(self, service: str, tag: str, limit: int = 20) -> list[dict[str, Any]]:
+        lim = max(1, min(100, int(limit)))
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    "SELECT * FROM xxl_job_runs WHERE service = ? AND tag = ? ORDER BY run_id DESC LIMIT ?",
+                    (service, tag, lim),
+                ).fetchall()
+            finally:
+                conn.close()
+        return [dict(r) for r in rows]

@@ -1,0 +1,92 @@
+:root {
+  color-scheme: light dark;
+  --bg: #f5f7fb;
+  --surface: #ffffff;
+  --surface-elevated: #f8fafc;
+  --surface-muted: #f1f5f9;
+  --input-bg: #ffffff;
+  --ink: #0f172a;
+  --ink-muted: #475569;
+  --ink-subtle: #64748b;
+  --border: #e2e8f0;
+  --border-strong: #cbd5e1;
+  --accent: #2563eb;
+  --accent-hover: #1d4ed8;
+  --accent-soft: #eff6ff;
+  --ok-bg: #dcfce7;
+  --ok-ink: #166534;
+  --ok-border: #86efac;
+  --warn-bg: #fef3c7;
+  --warn-ink: #92400e;
+  --warn-border: #fcd34d;
+  --err-bg: #fee2e2;
+  --err-ink: #991b1b;
+  --err-border: #fca5a5;
+  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
+}
+
+:root:has(> head > meta[name="color-scheme"][content="dark"]) {
+  --bg: #000000;
+  --surface: #0c0c0e;
+  --surface-elevated: #141417;
+  --surface-muted: #1b1b1f;
+  --input-bg: #121215;
+  --ink: #f4f4f6;
+  --ink-muted: #a1a1aa;
+  --ink-subtle: #71717a;
+  --border: rgba(255, 255, 255, 0.09);
+  --border-strong: rgba(255, 255, 255, 0.16);
+  --accent: #3b82f6;
+  --accent-hover: #60a5fa;
+  --accent-soft: rgba(59, 130, 246, 0.15);
+  --ok-bg: rgba(34, 197, 94, 0.14);
+  --ok-ink: #4ade80;
+  --ok-border: rgba(74, 222, 128, 0.3);
+  --warn-bg: rgba(245, 158, 11, 0.14);
+  --warn-ink: #fbbf24;
+  --warn-border: rgba(251, 191, 36, 0.3);
+  --err-bg: rgba(239, 68, 68, 0.14);
+  --err-ink: #f87171;
+  --err-border: rgba(248, 113, 113, 0.3);
+  --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.5);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) {
+    --bg: #000000;
+    --surface: #0c0c0e;
+    --surface-elevated: #141417;
+    --surface-muted: #1b1b1f;
+    --input-bg: #121215;
+    --ink: #f4f4f6;
+    --ink-muted: #a1a1aa;
+    --ink-subtle: #71717a;
+    --border: rgba(255, 255, 255, 0.09);
+    --border-strong: rgba(255, 255, 255, 0.16);
+    --accent: #3b82f6;
+    --accent-hover: #60a5fa;
+    --accent-soft: rgba(59, 130, 246, 0.15);
+    --ok-bg: rgba(34, 197, 94, 0.14);
+    --ok-ink: #4ade80;
+    --ok-border: rgba(74, 222, 128, 0.3);
+    --warn-bg: rgba(245, 158, 11, 0.14);
+    --warn-ink: #fbbf24;
+    --warn-border: rgba(251, 191, 36, 0.3);
+    --err-bg: rgba(239, 68, 68, 0.14);
+    --err-ink: #f87171;
+    --err-border: rgba(248, 113, 113, 0.3);
+    --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.5);
+  }
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}

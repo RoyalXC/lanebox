@@ -1,0 +1,88 @@
+# LaneBox declarative project configuration template
+# Copy to lanebox.yaml and adapt for your shared test environment.
+
+project:
+  name: acme-test-lanes
+  base_domain: lane.example.test
+  upstream_gateway: http://127.0.0.1:8080
+  smoke_ingress_base: http://127.0.0.1:8080
+  default_entry_path: /
+  ttl_days: 3
+
+routing:
+  lane_header: X-Lane-Tag
+  tag_sources: [subdomain, header, cookie]
+
+security:
+  auth_mode: local_token
+  admin_token_env: LANEBOX_ADMIN_TOKEN
+  enable_local_ca: true
+
+cluster:
+  min_free_mem_mb: 1536
+  sql_change_patterns:
+    - "\\.sql$"
+    - "/db/migration/"
+    - "liquibase"
+    - "flyway"
+  nodes:
+    - id: node-1
+      mode: local
+      ip: 127.0.0.1
+      max_containers: 8
+
+builders:
+  maven_cache_ext: true
+  pnpm_frozen_lockfile: true
+
+services:
+  backend:
+    order-service:
+      repo_url: https://github.com/example-org/order-service.git
+      builder: maven_jar
+      build_args: "-pl order-app -am"
+      health_path: /actuator/health
+      default_xmx: 1024m
+      plugins: [xxl_job]
+    auth-service:
+      repo_url: https://github.com/example-org/auth-service.git
+      builder: maven_jar
+      health_path: /actuator/health
+      default_xmx: 768m
+    billing-service:
+      repo_url: https://github.com/example-org/billing-service.git
+      builder: maven_jar
+      health_path: /actuator/health
+      default_xmx: 1536m
+  frontend:
+    web-console:
+      repo_url: https://github.com/example-org/web-console.git
+      builder: pnpm_dist
+      inject_overlay: true
+
+adapters:
+  config_proxy:
+    enabled: true
+    upstream_url: http://127.0.0.1:8888
+  xxl_job:
+    enabled: true
+    admin_upstream: http://127.0.0.1:8098
+    access_token_keys:
+      - xxl.job.accessToken
+      - xxl-job.accessToken
+  rocketmq:
+    enabled: false
+
+notifications:
+  warn_ttl_hours: 4
+  resource_cooldown_sec: 7200
+  providers:
+    - type: feishu
+      webhook_url_env: FEISHU_WEBHOOK_URL
+      secret_env: FEISHU_WEBHOOK_SECRET
+      events:
+        - deploy_failed
+        - container_abnormal
+        - ttl_expiring
+        - merged_auto_teardown
+        - host_resource_low
