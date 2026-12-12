@@ -9,6 +9,7 @@ from pathlib import Path
 import threading
 import time
 from typing import Any
+import urllib.parse
 import urllib.request
 
 from ..config import ClusterNodeConfig, LaneBoxConfig
@@ -49,6 +50,7 @@ class XxlJobCoordinator:
         self.runtime = runtime
         self._token_lock = threading.Lock()
         self._access_tokens: dict[tuple[str, str], str] = {}
+        self._token_neg_cache: dict[tuple[str, str], float] = {}
 
     def cache_access_token(self, service: str, tag: str, token: str) -> None:
         tok = str(token or "").strip()
@@ -68,7 +70,44 @@ class XxlJobCoordinator:
             val = str(os.environ.get(env_name) or "").strip()
             if val:
                 return val
-        return str(xxl_cfg.get("access_token") or "").strip()
+        static_tok = str(xxl_cfg.get("access_token") or "").strip()
+        if static_tok:
+            return static_tok
+
+        # Cold-start fallback: query upstream config center once (with 60s negative cache on miss/error)
+        cp_cfg = self.cfg.adapters.get("config_proxy") or {}
+        if not bool(cp_cfg.get("enabled", False)):
+            return ""
+        upstream = str(cp_cfg.get("upstream_url") or "").strip().rstrip("/")
+        if not upstream:
+            return ""
+        now_m = time.monotonic()
+        with self._token_lock:
+            neg_ts = self._token_neg_cache.get((service, tag), 0.0)
+        if neg_ts and (now_m - neg_ts) < 60.0:
+            return ""
+        profile = str(cp_cfg.get("default_profile") or "test").strip() or "test"
+        url = f"{upstream}/{urllib.parse.quote(service)}/{urllib.parse.quote(profile)}"
+        raw_keys = xxl_cfg.get("access_token_keys") or ["xxl.job.accessToken", "xxl-job.accessToken"]
+        token_keys = {str(k).strip().lower() for k in raw_keys if str(k).strip()}
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, method="GET"), timeout=5.0) as resp:
+                payload = json.loads(resp.read(1048576).decode("utf-8", errors="replace") or "{}")
+            if isinstance(payload, dict) and isinstance(payload.get("propertySources"), list):
+                for src in payload["propertySources"]:
+                    kv = src.get("source") if isinstance(src, dict) else None
+                    if not isinstance(kv, dict):
+                        continue
+                    for k, v in kv.items():
+                        if str(k).strip().lower() in token_keys and str(v or "").strip():
+                            tok = str(v).strip()
+                            self.cache_access_token(service, tag, tok)
+                            return tok
+        except Exception:
+            pass
+        with self._token_lock:
+            self._token_neg_cache[(service, tag)] = time.monotonic()
+        return ""
 
     def _discover_port_by_pid(self, service: str, tag: str, meta: dict[str, Any], access_token: str) -> tuple[str, int]:
         if self.runtime is None or meta.get("sleeping"):
@@ -133,7 +172,19 @@ class XxlJobCoordinator:
 
         online, host, port, source = self._resolve_executor(service, tag, refresh=refresh)
         artifact_raw = str(meta.get("artifact_path") or "").strip()
-        handlers = scan_artifact_xxl_handlers(Path(artifact_raw)) if artifact_raw else []
+        art_path: Path | None = Path(artifact_raw) if artifact_raw else None
+        if art_path is None or not art_path.exists():
+            xxl_cfg = self.cfg.adapters.get("xxl_job") or {}
+            roots = xxl_cfg.get("artifact_roots") or ()
+            if isinstance(roots, (list, tuple)):
+                for tmpl in roots:
+                    cand = str(tmpl or "").replace("{service}", service).replace("{tag}", tag).strip()
+                    if cand:
+                        cp = Path(cand)
+                        if cp.exists():
+                            art_path = cp
+                            break
+        handlers = scan_artifact_xxl_handlers(art_path) if (art_path is not None and art_path.exists()) else []
         ql = q.strip().lower()
         filtered = [
             h

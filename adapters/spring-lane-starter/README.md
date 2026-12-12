@@ -10,7 +10,7 @@ Add dependency:
 <dependency>
   <groupId>io.lanebox</groupId>
   <artifactId>spring-lane-starter</artifactId>
-  <version>0.4.1</version>
+  <version>0.5.0</version>
 </dependency>
 ```
 

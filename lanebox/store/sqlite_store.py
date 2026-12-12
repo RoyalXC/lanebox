@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import hashlib
+import json
 from pathlib import Path
 import secrets
 import sqlite3
@@ -109,6 +110,16 @@ class SQLiteStore:
                         started_at TEXT NOT NULL,
                         finished_at TEXT NOT NULL DEFAULT ''
                     );
+
+                    CREATE TABLE IF NOT EXISTS config_overrides (
+                        service TEXT NOT NULL,
+                        tag TEXT NOT NULL,
+                        overrides_json TEXT NOT NULL,
+                        raw_yaml TEXT NOT NULL DEFAULT '',
+                        updated_by TEXT NOT NULL DEFAULT '',
+                        updated_at TEXT NOT NULL,
+                        PRIMARY KEY (service, tag)
+                    );
                     """
                 )
                 conn.commit()
@@ -152,6 +163,129 @@ class SQLiteStore:
             finally:
                 conn.close()
         return [dict(r) for r in rows]
+
+    @staticmethod
+    def _row_to_config_override(row: sqlite3.Row | None, service: str, tag: str) -> dict[str, Any]:
+        if row is None:
+            return {
+                "service": service,
+                "tag": tag,
+                "overrides": {},
+                "raw_yaml": "",
+                "updated_by": "",
+                "updated_at": "",
+            }
+        ov: dict[str, str] = {}
+        try:
+            parsed = json.loads(row["overrides_json"] or "{}")
+            if isinstance(parsed, dict):
+                ov = {str(k).strip(): str(v) for k, v in parsed.items() if str(k).strip()}
+        except ValueError:
+            ov = {}
+        return {
+            "service": str(row["service"] or service),
+            "tag": str(row["tag"] or tag),
+            "overrides": ov,
+            "raw_yaml": str(row["raw_yaml"] or ""),
+            "updated_by": str(row["updated_by"] or ""),
+            "updated_at": str(row["updated_at"] or ""),
+        }
+
+    def get_config_override(self, service: str, tag: str) -> dict[str, Any]:
+        svc = str(service or "").strip()
+        clean_tag = str(tag or "").strip()
+        if not svc or not clean_tag:
+            return self._row_to_config_override(None, svc, clean_tag)
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT * FROM config_overrides WHERE service = ? AND tag = ?",
+                    (svc, clean_tag),
+                ).fetchone()
+            finally:
+                conn.close()
+        return self._row_to_config_override(row, svc, clean_tag)
+
+    def set_config_override(
+        self,
+        service: str,
+        tag: str,
+        overrides: dict[str, str],
+        *,
+        raw_yaml: str = "",
+        operator: str = "",
+    ) -> dict[str, Any]:
+        svc = str(service or "").strip()
+        clean_tag = str(tag or "").strip()
+        clean_map = {str(k).strip(): str(v) for k, v in (overrides or {}).items() if str(k).strip()}
+        raw_text = str(raw_yaml or "")
+        if not clean_map and not raw_text.strip():
+            self.delete_config_override(svc, clean_tag)
+            return self._row_to_config_override(None, svc, clean_tag)
+        ts = now_iso()
+        ov_json = json.dumps(clean_map, ensure_ascii=False, sort_keys=True)
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO config_overrides (service, tag, overrides_json, raw_yaml, updated_by, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(service, tag) DO UPDATE SET
+                        overrides_json=excluded.overrides_json,
+                        raw_yaml=excluded.raw_yaml,
+                        updated_by=excluded.updated_by,
+                        updated_at=excluded.updated_at
+                    """,
+                    (svc, clean_tag, ov_json, raw_text, str(operator or "").strip(), ts),
+                )
+                conn.commit()
+                row = conn.execute(
+                    "SELECT * FROM config_overrides WHERE service = ? AND tag = ?",
+                    (svc, clean_tag),
+                ).fetchone()
+            finally:
+                conn.close()
+        return self._row_to_config_override(row, svc, clean_tag)
+
+    def delete_config_override(self, service: str, tag: str) -> bool:
+        svc = str(service or "").strip()
+        clean_tag = str(tag or "").strip()
+        if not svc or not clean_tag:
+            return False
+        with self._lock:
+            conn = self._connect()
+            try:
+                cur = conn.execute(
+                    "DELETE FROM config_overrides WHERE service = ? AND tag = ?",
+                    (svc, clean_tag),
+                )
+                conn.commit()
+                return cur.rowcount > 0
+            finally:
+                conn.close()
+
+    def list_config_overrides(self, *, service: str = "", tag: str = "") -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        vals: list[Any] = []
+        if str(service or "").strip():
+            clauses.append("service = ?")
+            vals.append(str(service).strip())
+        if str(tag or "").strip():
+            clauses.append("tag = ?")
+            vals.append(str(tag).strip())
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    f"SELECT * FROM config_overrides {where} ORDER BY service ASC, tag ASC",
+                    tuple(vals),
+                ).fetchall()
+            finally:
+                conn.close()
+        return [self._row_to_config_override(r, str(r["service"]), str(r["tag"])) for r in rows]
 
     @staticmethod
     def _hash_token(plaintext: str) -> str:
@@ -262,6 +396,129 @@ class SQLiteStore:
             finally:
                 conn.close()
         return [dict(r) for r in rows]
+
+    @staticmethod
+    def _row_to_config_override(row: sqlite3.Row | None, service: str, tag: str) -> dict[str, Any]:
+        if row is None:
+            return {
+                "service": service,
+                "tag": tag,
+                "overrides": {},
+                "raw_yaml": "",
+                "updated_by": "",
+                "updated_at": "",
+            }
+        ov: dict[str, str] = {}
+        try:
+            parsed = json.loads(row["overrides_json"] or "{}")
+            if isinstance(parsed, dict):
+                ov = {str(k).strip(): str(v) for k, v in parsed.items() if str(k).strip()}
+        except ValueError:
+            ov = {}
+        return {
+            "service": str(row["service"] or service),
+            "tag": str(row["tag"] or tag),
+            "overrides": ov,
+            "raw_yaml": str(row["raw_yaml"] or ""),
+            "updated_by": str(row["updated_by"] or ""),
+            "updated_at": str(row["updated_at"] or ""),
+        }
+
+    def get_config_override(self, service: str, tag: str) -> dict[str, Any]:
+        svc = str(service or "").strip()
+        clean_tag = str(tag or "").strip()
+        if not svc or not clean_tag:
+            return self._row_to_config_override(None, svc, clean_tag)
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT * FROM config_overrides WHERE service = ? AND tag = ?",
+                    (svc, clean_tag),
+                ).fetchone()
+            finally:
+                conn.close()
+        return self._row_to_config_override(row, svc, clean_tag)
+
+    def set_config_override(
+        self,
+        service: str,
+        tag: str,
+        overrides: dict[str, str],
+        *,
+        raw_yaml: str = "",
+        operator: str = "",
+    ) -> dict[str, Any]:
+        svc = str(service or "").strip()
+        clean_tag = str(tag or "").strip()
+        clean_map = {str(k).strip(): str(v) for k, v in (overrides or {}).items() if str(k).strip()}
+        raw_text = str(raw_yaml or "")
+        if not clean_map and not raw_text.strip():
+            self.delete_config_override(svc, clean_tag)
+            return self._row_to_config_override(None, svc, clean_tag)
+        ts = now_iso()
+        ov_json = json.dumps(clean_map, ensure_ascii=False, sort_keys=True)
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO config_overrides (service, tag, overrides_json, raw_yaml, updated_by, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(service, tag) DO UPDATE SET
+                        overrides_json=excluded.overrides_json,
+                        raw_yaml=excluded.raw_yaml,
+                        updated_by=excluded.updated_by,
+                        updated_at=excluded.updated_at
+                    """,
+                    (svc, clean_tag, ov_json, raw_text, str(operator or "").strip(), ts),
+                )
+                conn.commit()
+                row = conn.execute(
+                    "SELECT * FROM config_overrides WHERE service = ? AND tag = ?",
+                    (svc, clean_tag),
+                ).fetchone()
+            finally:
+                conn.close()
+        return self._row_to_config_override(row, svc, clean_tag)
+
+    def delete_config_override(self, service: str, tag: str) -> bool:
+        svc = str(service or "").strip()
+        clean_tag = str(tag or "").strip()
+        if not svc or not clean_tag:
+            return False
+        with self._lock:
+            conn = self._connect()
+            try:
+                cur = conn.execute(
+                    "DELETE FROM config_overrides WHERE service = ? AND tag = ?",
+                    (svc, clean_tag),
+                )
+                conn.commit()
+                return cur.rowcount > 0
+            finally:
+                conn.close()
+
+    def list_config_overrides(self, *, service: str = "", tag: str = "") -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        vals: list[Any] = []
+        if str(service or "").strip():
+            clauses.append("service = ?")
+            vals.append(str(service).strip())
+        if str(tag or "").strip():
+            clauses.append("tag = ?")
+            vals.append(str(tag).strip())
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    f"SELECT * FROM config_overrides {where} ORDER BY service ASC, tag ASC",
+                    tuple(vals),
+                ).fetchall()
+            finally:
+                conn.close()
+        return [self._row_to_config_override(r, str(r["service"]), str(r["tag"])) for r in rows]
 
     def should_send_notification(self, dedup_key: str, cooldown_sec: int = 0) -> bool:
         key = dedup_key.strip()
@@ -380,6 +637,129 @@ class SQLiteStore:
             finally:
                 conn.close()
         return [dict(r) for r in rows]
+
+    @staticmethod
+    def _row_to_config_override(row: sqlite3.Row | None, service: str, tag: str) -> dict[str, Any]:
+        if row is None:
+            return {
+                "service": service,
+                "tag": tag,
+                "overrides": {},
+                "raw_yaml": "",
+                "updated_by": "",
+                "updated_at": "",
+            }
+        ov: dict[str, str] = {}
+        try:
+            parsed = json.loads(row["overrides_json"] or "{}")
+            if isinstance(parsed, dict):
+                ov = {str(k).strip(): str(v) for k, v in parsed.items() if str(k).strip()}
+        except ValueError:
+            ov = {}
+        return {
+            "service": str(row["service"] or service),
+            "tag": str(row["tag"] or tag),
+            "overrides": ov,
+            "raw_yaml": str(row["raw_yaml"] or ""),
+            "updated_by": str(row["updated_by"] or ""),
+            "updated_at": str(row["updated_at"] or ""),
+        }
+
+    def get_config_override(self, service: str, tag: str) -> dict[str, Any]:
+        svc = str(service or "").strip()
+        clean_tag = str(tag or "").strip()
+        if not svc or not clean_tag:
+            return self._row_to_config_override(None, svc, clean_tag)
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT * FROM config_overrides WHERE service = ? AND tag = ?",
+                    (svc, clean_tag),
+                ).fetchone()
+            finally:
+                conn.close()
+        return self._row_to_config_override(row, svc, clean_tag)
+
+    def set_config_override(
+        self,
+        service: str,
+        tag: str,
+        overrides: dict[str, str],
+        *,
+        raw_yaml: str = "",
+        operator: str = "",
+    ) -> dict[str, Any]:
+        svc = str(service or "").strip()
+        clean_tag = str(tag or "").strip()
+        clean_map = {str(k).strip(): str(v) for k, v in (overrides or {}).items() if str(k).strip()}
+        raw_text = str(raw_yaml or "")
+        if not clean_map and not raw_text.strip():
+            self.delete_config_override(svc, clean_tag)
+            return self._row_to_config_override(None, svc, clean_tag)
+        ts = now_iso()
+        ov_json = json.dumps(clean_map, ensure_ascii=False, sort_keys=True)
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO config_overrides (service, tag, overrides_json, raw_yaml, updated_by, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(service, tag) DO UPDATE SET
+                        overrides_json=excluded.overrides_json,
+                        raw_yaml=excluded.raw_yaml,
+                        updated_by=excluded.updated_by,
+                        updated_at=excluded.updated_at
+                    """,
+                    (svc, clean_tag, ov_json, raw_text, str(operator or "").strip(), ts),
+                )
+                conn.commit()
+                row = conn.execute(
+                    "SELECT * FROM config_overrides WHERE service = ? AND tag = ?",
+                    (svc, clean_tag),
+                ).fetchone()
+            finally:
+                conn.close()
+        return self._row_to_config_override(row, svc, clean_tag)
+
+    def delete_config_override(self, service: str, tag: str) -> bool:
+        svc = str(service or "").strip()
+        clean_tag = str(tag or "").strip()
+        if not svc or not clean_tag:
+            return False
+        with self._lock:
+            conn = self._connect()
+            try:
+                cur = conn.execute(
+                    "DELETE FROM config_overrides WHERE service = ? AND tag = ?",
+                    (svc, clean_tag),
+                )
+                conn.commit()
+                return cur.rowcount > 0
+            finally:
+                conn.close()
+
+    def list_config_overrides(self, *, service: str = "", tag: str = "") -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        vals: list[Any] = []
+        if str(service or "").strip():
+            clauses.append("service = ?")
+            vals.append(str(service).strip())
+        if str(tag or "").strip():
+            clauses.append("tag = ?")
+            vals.append(str(tag).strip())
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    f"SELECT * FROM config_overrides {where} ORDER BY service ASC, tag ASC",
+                    tuple(vals),
+                ).fetchall()
+            finally:
+                conn.close()
+        return [self._row_to_config_override(r, str(r["service"]), str(r["tag"])) for r in rows]
 
     def delete_xxl_executor(self, service: str, tag: str) -> int:
         with self._lock:
@@ -560,3 +940,126 @@ class SQLiteStore:
             finally:
                 conn.close()
         return [dict(r) for r in rows]
+
+    @staticmethod
+    def _row_to_config_override(row: sqlite3.Row | None, service: str, tag: str) -> dict[str, Any]:
+        if row is None:
+            return {
+                "service": service,
+                "tag": tag,
+                "overrides": {},
+                "raw_yaml": "",
+                "updated_by": "",
+                "updated_at": "",
+            }
+        ov: dict[str, str] = {}
+        try:
+            parsed = json.loads(row["overrides_json"] or "{}")
+            if isinstance(parsed, dict):
+                ov = {str(k).strip(): str(v) for k, v in parsed.items() if str(k).strip()}
+        except ValueError:
+            ov = {}
+        return {
+            "service": str(row["service"] or service),
+            "tag": str(row["tag"] or tag),
+            "overrides": ov,
+            "raw_yaml": str(row["raw_yaml"] or ""),
+            "updated_by": str(row["updated_by"] or ""),
+            "updated_at": str(row["updated_at"] or ""),
+        }
+
+    def get_config_override(self, service: str, tag: str) -> dict[str, Any]:
+        svc = str(service or "").strip()
+        clean_tag = str(tag or "").strip()
+        if not svc or not clean_tag:
+            return self._row_to_config_override(None, svc, clean_tag)
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT * FROM config_overrides WHERE service = ? AND tag = ?",
+                    (svc, clean_tag),
+                ).fetchone()
+            finally:
+                conn.close()
+        return self._row_to_config_override(row, svc, clean_tag)
+
+    def set_config_override(
+        self,
+        service: str,
+        tag: str,
+        overrides: dict[str, str],
+        *,
+        raw_yaml: str = "",
+        operator: str = "",
+    ) -> dict[str, Any]:
+        svc = str(service or "").strip()
+        clean_tag = str(tag or "").strip()
+        clean_map = {str(k).strip(): str(v) for k, v in (overrides or {}).items() if str(k).strip()}
+        raw_text = str(raw_yaml or "")
+        if not clean_map and not raw_text.strip():
+            self.delete_config_override(svc, clean_tag)
+            return self._row_to_config_override(None, svc, clean_tag)
+        ts = now_iso()
+        ov_json = json.dumps(clean_map, ensure_ascii=False, sort_keys=True)
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO config_overrides (service, tag, overrides_json, raw_yaml, updated_by, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(service, tag) DO UPDATE SET
+                        overrides_json=excluded.overrides_json,
+                        raw_yaml=excluded.raw_yaml,
+                        updated_by=excluded.updated_by,
+                        updated_at=excluded.updated_at
+                    """,
+                    (svc, clean_tag, ov_json, raw_text, str(operator or "").strip(), ts),
+                )
+                conn.commit()
+                row = conn.execute(
+                    "SELECT * FROM config_overrides WHERE service = ? AND tag = ?",
+                    (svc, clean_tag),
+                ).fetchone()
+            finally:
+                conn.close()
+        return self._row_to_config_override(row, svc, clean_tag)
+
+    def delete_config_override(self, service: str, tag: str) -> bool:
+        svc = str(service or "").strip()
+        clean_tag = str(tag or "").strip()
+        if not svc or not clean_tag:
+            return False
+        with self._lock:
+            conn = self._connect()
+            try:
+                cur = conn.execute(
+                    "DELETE FROM config_overrides WHERE service = ? AND tag = ?",
+                    (svc, clean_tag),
+                )
+                conn.commit()
+                return cur.rowcount > 0
+            finally:
+                conn.close()
+
+    def list_config_overrides(self, *, service: str = "", tag: str = "") -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        vals: list[Any] = []
+        if str(service or "").strip():
+            clauses.append("service = ?")
+            vals.append(str(service).strip())
+        if str(tag or "").strip():
+            clauses.append("tag = ?")
+            vals.append(str(tag).strip())
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    f"SELECT * FROM config_overrides {where} ORDER BY service ASC, tag ASC",
+                    tuple(vals),
+                ).fetchall()
+            finally:
+                conn.close()
+        return [self._row_to_config_override(r, str(r["service"]), str(r["tag"])) for r in rows]

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lanebox"
-version = "0.4.1"
+version = "0.5.0"
 description = "Lightweight side-car microservice test swimlanes and AI-native dev-test workbench"
 readme = "README.md"
 license = { text = "Apache-2.0" }

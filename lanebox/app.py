@@ -19,7 +19,7 @@ from .core.scheduler import NodeScheduler
 from .core.xxl_coordinator import XxlJobCoordinator
 from .plugins.mq.rocketmq import RocketMqWorkbenchPlugin
 from .plugins.notifiers.webhook import WebhookNotifier
-from .plugins.registries.config_proxy import SpringConfigProxyAdapter
+from .plugins.registries.config_proxy import ConfigRewriteRule, SpringConfigProxyAdapter
 from .plugins.registries.nacos import NacosRegistryAdapter
 from .plugins.registry import load_plugin_modules
 from .plugins.vcs import GitHubMergeDetector, GitLabMergeDetector, GitLocalMergeDetector
@@ -89,9 +89,20 @@ def build_context(
     xxl = XxlJobCoordinator(cfg, store, instances, runtime=runtime)
     mq_plugin = RocketMqWorkbenchPlugin(cfg)
     xxl_cfg = cfg.adapters.get("xxl_job") or {}
+    cp_cfg = cfg.adapters.get("config_proxy") or {}
+    cp_rules: list[ConfigRewriteRule] = []
+    for raw_rule in cp_cfg.get("rules") or ():
+        if isinstance(raw_rule, dict) and str(raw_rule.get("match_key_regex") or "").strip():
+            cp_rules.append(
+                ConfigRewriteRule(
+                    match_key_regex=str(raw_rule["match_key_regex"]),
+                    rewrite=str(raw_rule.get("rewrite") or ""),
+                )
+            )
     config_proxy = SpringConfigProxyAdapter(
         control_port=control_port,
         xxl_proxy_enabled=bool(xxl_cfg.get("enabled", True)),
+        rules=tuple(cp_rules),
     )
     return LaneBoxContext(
         cfg=cfg,

@@ -217,6 +217,33 @@ TOOLS: list[dict[str, Any]] = [
         "description": "List built-in workbench plugins, dynamic extension modules, and custom builders (read-only).",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
+    {
+        "name": "lane_config_get",
+        "description": "Read per-(service, tag) Spring Cloud Config overrides stored in LaneBox (read-only).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "service": {"type": "string"},
+                "tag": {"type": "string"},
+            },
+            "required": ["service", "tag"],
+        },
+    },
+    {
+        "name": "lane_config_set",
+        "description": "Set or clear per-(service, tag) Spring Cloud Config overrides (YAML or flattened key-value map).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "service": {"type": "string"},
+                "tag": {"type": "string"},
+                "yaml": {"type": "string", "description": "Optional YAML overrides document"},
+                "overrides": {"type": "object", "description": "Optional flat key-value string map"},
+                "clear": {"type": "boolean", "description": "Delete overrides when true"},
+            },
+            "required": ["service", "tag"],
+        },
+    },
 ]
 
 
@@ -327,6 +354,21 @@ def dispatch_tool(name: str, args: dict[str, Any] | None) -> dict[str, Any]:
         return api_call(base, tok, "GET", f"/api/v1/jobs/{jid}/log?lines={lines}")
     if name == "lane_plugins":
         return api_call(base, tok, "GET", "/api/v1/plugins")
+    if name == "lane_config_get":
+        svc = urllib.parse.quote(str(p["service"]))
+        tag = urllib.parse.quote(normalize_tag(str(p["tag"])))
+        return api_call(base, tok, "GET", f"/api/v1/config/{svc}/{tag}")
+    if name == "lane_config_set":
+        svc = urllib.parse.quote(str(p["service"]))
+        tag = urllib.parse.quote(normalize_tag(str(p["tag"])))
+        if p.get("clear"):
+            return api_call(base, tok, "DELETE", f"/api/v1/config/{svc}/{tag}")
+        cfg_body: dict[str, Any] = {}
+        if p.get("yaml") is not None:
+            cfg_body["yaml"] = str(p["yaml"])
+        if isinstance(p.get("overrides"), dict):
+            cfg_body["overrides"] = p["overrides"]
+        return api_call(base, tok, "POST", f"/api/v1/config/{svc}/{tag}", body=cfg_body)
 
     raise ValueError(f"Unknown tool: {name}")
 

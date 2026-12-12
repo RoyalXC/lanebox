@@ -118,6 +118,7 @@ class PluginsConfig:
     modules: tuple[str, ...] = ()
     extra_head_scripts: tuple[str, ...] = ()
     extra_body_scripts: tuple[str, ...] = ()
+    extra_dashboard_scripts: tuple[str, ...] = ()
     extra_nginx_includes: tuple[str, ...] = ()
 
 
@@ -384,10 +385,12 @@ def validate_config_dict(raw: dict[str, Any]) -> LaneBoxConfig:
             raise ValueError(f"invalid plugins.modules entry: {mod_name!r}")
     pl_head = _as_str_list(pl_raw.get("extra_head_scripts"), ())
     pl_body = _as_str_list(pl_raw.get("extra_body_scripts"), ())
+    pl_dash = _as_str_list(pl_raw.get("extra_dashboard_scripts"), ())
     pl_inc = _as_str_list(pl_raw.get("extra_nginx_includes"), ())
     for s_val, ctx_k in (
         *[(x, "extra_head_scripts") for x in pl_head],
         *[(x, "extra_body_scripts") for x in pl_body],
+        *[(x, "extra_dashboard_scripts") for x in pl_dash],
         *[(x, "extra_nginx_includes") for x in pl_inc],
     ):
         if any(ch.isspace() or ch in "'\"<>;\r\n" for ch in s_val):
@@ -396,6 +399,7 @@ def validate_config_dict(raw: dict[str, Any]) -> LaneBoxConfig:
         modules=pl_modules,
         extra_head_scripts=pl_head,
         extra_body_scripts=pl_body,
+        extra_dashboard_scripts=pl_dash,
         extra_nginx_includes=pl_inc,
     )
 

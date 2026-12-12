@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 from pathlib import Path
@@ -202,8 +203,78 @@ def parse_xxl_jobs_from_class_bytes(data: bytes) -> list[dict[str, str]]:
         return []
 
 
+_SKIP_LIB_JAR_PREFIXES = (
+    "spring-",
+    "tomcat-",
+    "netty-",
+    "jackson-",
+    "jakarta.",
+    "javax.",
+    "commons-",
+    "slf4j-",
+    "logback-",
+    "log4j-",
+    "guava-",
+    "mybatis-",
+    "nacos-",
+    "dubbo-",
+    "rocketmq-",
+    "xxl-job-",
+    "mysql-",
+    "lettuce-",
+    "redisson-",
+    "poi-",
+    "hutool-",
+    "fastjson",
+    "protobuf-",
+    "grpc-",
+    "aws-",
+    "aliyun-",
+    "kotlin-",
+    "reactor-",
+    "micrometer-",
+    "junit-",
+    "mockito-",
+    "byte-buddy-",
+    "asm-",
+    "bcprov-",
+    "okhttp",
+    "okio",
+    "hibernate-",
+    "caffeine-",
+    "snakeyaml-",
+    "swagger-",
+    "springdoc-",
+    "sentinel-",
+    "seata-",
+    "antlr",
+    "javassist",
+    "cglib",
+    "lombok",
+    "lucene-",
+    "elasticsearch-",
+)
+
+
+def _should_skip_lib_jar(name: str) -> bool:
+    base = Path(name).name.lower()
+    return any(base.startswith(pfx) for pfx in _SKIP_LIB_JAR_PREFIXES)
+
+
+def _scan_nested_jar_bytes(jar_bytes: bytes, add_fn: Any) -> None:
+    try:
+        with zipfile.ZipFile(io.BytesIO(jar_bytes), "r") as sub_zf:
+            for sub_name in sub_zf.namelist():
+                if sub_name.endswith(".class"):
+                    raw = sub_zf.read(sub_name)
+                    if b"XxlJob" in raw:
+                        add_fn(parse_xxl_jobs_from_class_bytes(raw))
+    except (OSError, zipfile.BadZipFile):
+        return
+
+
 def scan_artifact_xxl_handlers(artifact_path: Path) -> list[dict[str, str]]:
-    """Scan a compiled classes directory or fat/library JAR for `@XxlJob` handlers."""
+    """Scan a compiled classes directory, unpacked Spring Boot dir, or fat/library JAR for `@XxlJob` handlers."""
     handlers: list[dict[str, str]] = []
     seen: set[tuple[str, str, str]] = set()
 
@@ -217,15 +288,32 @@ def scan_artifact_xxl_handlers(artifact_path: Path) -> list[dict[str, str]]:
     if artifact_path.is_dir():
         for cls_file in artifact_path.rglob("*.class"):
             try:
-                _add(parse_xxl_jobs_from_class_bytes(cls_file.read_bytes()))
+                raw = cls_file.read_bytes()
+                if b"XxlJob" in raw:
+                    _add(parse_xxl_jobs_from_class_bytes(raw))
             except OSError:
                 continue
+        lib_dir = artifact_path / "BOOT-INF" / "lib"
+        if lib_dir.is_dir():
+            for lib_jar in lib_dir.glob("*.jar"):
+                if _should_skip_lib_jar(lib_jar.name):
+                    continue
+                try:
+                    _scan_nested_jar_bytes(lib_jar.read_bytes(), _add)
+                except OSError:
+                    continue
     elif artifact_path.is_file() and artifact_path.suffix == ".jar":
         try:
             with zipfile.ZipFile(artifact_path, "r") as zf:
                 for name in zf.namelist():
                     if name.endswith(".class"):
-                        _add(parse_xxl_jobs_from_class_bytes(zf.read(name)))
+                        raw = zf.read(name)
+                        if b"XxlJob" in raw:
+                            _add(parse_xxl_jobs_from_class_bytes(raw))
+                    elif name.startswith("BOOT-INF/lib/") and name.endswith(".jar"):
+                        if _should_skip_lib_jar(name):
+                            continue
+                        _scan_nested_jar_bytes(zf.read(name), _add)
         except (OSError, zipfile.BadZipFile):
             pass
 

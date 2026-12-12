@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import html
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
@@ -16,7 +17,7 @@ import urllib.parse
 import urllib.request
 
 from .. import __version__
-from ..config import ClusterNodeConfig, LaneBoxConfig, service_default_xmx_map
+from ..config import SERVICE_NAME_RE, ClusterNodeConfig, LaneBoxConfig, service_default_xmx_map
 from ..core.artifact_gc import prune_artifacts
 from ..core.deploy_pipeline import DeployPipeline
 from ..core.lane_lifecycle import build_lane_matrix, build_lanes_summary, renew_lane_ttl
@@ -26,11 +27,12 @@ from ..core.smoke_probe import TAG_SAFE_RE, run_smoke_probe
 from ..core.xxl_coordinator import XxlJobCoordinator
 from ..plugins.base import AuthProvider, Identity
 from ..plugins.mq.rocketmq import RocketMqWorkbenchPlugin
-from ..plugins.registries.config_proxy import SpringConfigProxyAdapter
+from ..plugins.registries.config_proxy import SpringConfigProxyAdapter, flatten_config_dict
 from ..plugins.registries.nacos import NacosRegistryAdapter
 from ..plugins.registry import PluginRegistry
 from ..store.instances_repo import InstancesRepo
 from ..store.sqlite_store import SQLiteStore
+from ..yaml_lite import parse_yaml
 
 
 @dataclass
@@ -165,6 +167,30 @@ def create_http_server(ctx: LaneBoxContext, host: str = "127.0.0.1", port: int =
             if self.command != "HEAD":
                 self.wfile.write(body)
 
+        def _send_dashboard_html(self) -> None:
+            index_file = (ctx.web_dir / "index.html").resolve()
+            if not index_file.is_file():
+                self._send_json(int(HTTPStatus.NOT_FOUND), {"error": "dashboard not found"})
+                return
+            scripts = tuple(getattr(ctx.cfg.plugins, "extra_dashboard_scripts", ()) or ())
+            if not scripts:
+                self._send_file(index_file)
+                return
+            raw_html = index_file.read_text(encoding="utf-8")
+            tags = "\n  ".join(f'<script src="{html.escape(s, quote=True)}"></script>' for s in scripts if s)
+            if "</body>" in raw_html:
+                raw_html = raw_html.replace("</body>", f"  {tags}\n</body>", 1)
+            else:
+                raw_html = f"{raw_html}\n{tags}\n"
+            body = raw_html.encode("utf-8")
+            self.send_response(int(HTTPStatus.OK))
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+
         def _read_json_any(self, max_bytes: int = 131072) -> Any | None:
             raw_len = self.headers.get("Content-Length") or "0"
             try:
@@ -281,7 +307,8 @@ def create_http_server(ctx: LaneBoxContext, host: str = "127.0.0.1", port: int =
             if not self._is_internal_trusted():
                 self._send_json(int(HTTPStatus.FORBIDDEN), {"error": "trusted internal proxy only"})
                 return
-            rel = path.removeprefix("/internal/config-proxy/")
+            prefix = "/internal/config-proxy-svc/" if path.startswith("/internal/config-proxy-svc/") else "/internal/config-proxy/"
+            rel = path.removeprefix(prefix)
             parts = [urllib.parse.unquote(seg).strip() for seg in rel.split("/", 2)]
             if len(parts) < 3 or not parts[0] or not parts[1] or not parts[2]:
                 self._send_json(int(HTTPStatus.BAD_REQUEST), {"error": "expected /internal/config-proxy/<svc>/<tag>/<path>"})
@@ -334,6 +361,10 @@ def create_http_server(ctx: LaneBoxContext, host: str = "127.0.0.1", port: int =
                             src_copy["source"] = ctx.nacos.rewrite_properties(str_kv, service=service, tag=tag)
                     new_sources.append(src_copy)
                 rewritten["propertySources"] = new_sources
+            ov_rec = ctx.store.get_config_override(service, tag)
+            ov_map = ov_rec.get("overrides") or {}
+            if ov_map:
+                rewritten = ctx.config_proxy.inject_overrides(rewritten, service=service, tag=tag, overrides=ov_map)
             self._send_json(int(HTTPStatus.OK), rewritten)
 
         def _handle_revoke_token(self, token_id: str, ident: Identity) -> None:
@@ -386,7 +417,7 @@ def create_http_server(ctx: LaneBoxContext, host: str = "127.0.0.1", port: int =
                 return
 
             if path in ("/", "/index.html", "/lanebox", "/lanebox/"):
-                self._send_file(ctx.web_dir / "index.html")
+                self._send_dashboard_html()
                 return
 
             if path.startswith("/assets/"):
@@ -407,7 +438,7 @@ def create_http_server(ctx: LaneBoxContext, host: str = "127.0.0.1", port: int =
                 )
                 return
 
-            if path.startswith("/internal/config-proxy/"):
+            if path.startswith("/internal/config-proxy/") or path.startswith("/internal/config-proxy-svc/"):
                 self._handle_config_proxy(path, parsed.query)
                 return
 
@@ -684,6 +715,25 @@ def create_http_server(ctx: LaneBoxContext, host: str = "127.0.0.1", port: int =
                 self._send_json(int(HTTPStatus.BAD_REQUEST), {"error": "invalid xxl path"})
                 return
 
+            if path == "/api/v1/config":
+                svc_q = (qs.get("service") or [""])[0].strip()
+                tag_q = (qs.get("tag") or [""])[0].strip()
+                self._send_json(int(HTTPStatus.OK), {"ok": True, "items": ctx.store.list_config_overrides(service=svc_q, tag=tag_q)})
+                return
+
+            if path.startswith("/api/v1/config/"):
+                parts = [urllib.parse.unquote(seg).strip() for seg in path.removeprefix("/api/v1/config/").split("/")]
+                if len(parts) != 2 or not parts[0] or not parts[1]:
+                    self._send_json(int(HTTPStatus.BAD_REQUEST), {"error": "expected /api/v1/config/<service>/<tag>"})
+                    return
+                svc, clean_tag = parts
+                if not SERVICE_NAME_RE.fullmatch(svc) or not TAG_SAFE_RE.fullmatch(clean_tag) or clean_tag == "baseline":
+                    self._send_json(int(HTTPStatus.BAD_REQUEST), {"error": "invalid service or tag"})
+                    return
+                rec = ctx.store.get_config_override(svc, clean_tag)
+                self._send_json(int(HTTPStatus.OK), {"ok": True, **rec})
+                return
+
             if path == "/api/v1/tokens":
                 op_filter = "" if ident.role == "admin" else ident.operator
                 self._send_json(int(HTTPStatus.OK), {"ok": True, "tokens": ctx.store.list_personal_tokens(op_filter)})
@@ -820,6 +870,7 @@ def create_http_server(ctx: LaneBoxContext, host: str = "127.0.0.1", port: int =
                     force_clean=bool(body.get("force_clean")),
                     force_mem=bool(body.get("force_mem")),
                     allow_main=bool(body.get("allow_main")),
+                    options=body.get("options") if isinstance(body.get("options"), dict) else None,
                 )
                 self._send_json(code, payload)
                 return
@@ -834,12 +885,14 @@ def create_http_server(ctx: LaneBoxContext, host: str = "127.0.0.1", port: int =
             if path.startswith("/api/v1/services/"):
                 assert ctx.runtime is not None and ctx.scheduler is not None
                 parts = [urllib.parse.unquote(seg).strip() for seg in path.removeprefix("/api/v1/services/").split("/")]
-                if len(parts) != 3 or parts[2] not in {"sleep", "wake", "teardown"}:
-                    self._send_json(int(HTTPStatus.BAD_REQUEST), {"error": "expected /api/v1/services/<service>/<tag>/(sleep|wake|teardown)"})
+                if len(parts) != 3 or parts[2] not in {"sleep", "wake", "restart", "teardown"}:
+                    self._send_json(int(HTTPStatus.BAD_REQUEST), {"error": "expected /api/v1/services/<service>/<tag>/(sleep|wake|restart|teardown)"})
                     return
                 svc, tag, act = parts
                 if act == "sleep":
                     code, payload = ctx.runtime.sleep_service(svc, tag, operator=ident.operator)
+                elif act == "restart":
+                    code, payload = ctx.runtime.restart_service(svc, tag, operator=ident.operator)
                 elif act == "teardown":
                     code, payload = ctx.runtime.teardown_service(svc, tag, operator=ident.operator, work_dir=ctx.work_dir)
                 else:
@@ -960,6 +1013,45 @@ def create_http_server(ctx: LaneBoxContext, host: str = "127.0.0.1", port: int =
                 self._send_json(code, payload)
                 return
 
+            if path.startswith("/api/v1/config/"):
+                parts = [urllib.parse.unquote(seg).strip() for seg in path.removeprefix("/api/v1/config/").split("/")]
+                if len(parts) != 2 or not parts[0] or not parts[1]:
+                    self._send_json(int(HTTPStatus.BAD_REQUEST), {"error": "expected /api/v1/config/<service>/<tag>"})
+                    return
+                svc, clean_tag = parts
+                if not SERVICE_NAME_RE.fullmatch(svc) or not TAG_SAFE_RE.fullmatch(clean_tag) or clean_tag == "baseline":
+                    self._send_json(int(HTTPStatus.BAD_REQUEST), {"error": "invalid service or tag"})
+                    return
+                merged: dict[str, str] = {}
+                raw_yaml = str(body.get("yaml") or body.get("raw_yaml") or "")
+                if raw_yaml.strip():
+                    try:
+                        parsed_yaml = parse_yaml(raw_yaml)
+                    except Exception as exc:
+                        self._send_json(int(HTTPStatus.BAD_REQUEST), {"error": f"invalid YAML: {exc}"})
+                        return
+                    if parsed_yaml is not None and not isinstance(parsed_yaml, dict):
+                        self._send_json(int(HTTPStatus.BAD_REQUEST), {"error": "YAML root must be a key-value mapping"})
+                        return
+                    merged.update(flatten_config_dict(parsed_yaml or {}))
+                raw_ov = body.get("overrides")
+                if isinstance(raw_ov, dict):
+                    for k, v in raw_ov.items():
+                        ks = str(k).strip()
+                        if ks:
+                            merged[ks] = "" if v is None else str(v)
+                saved = ctx.store.set_config_override(svc, clean_tag, merged, raw_yaml=raw_yaml, operator=ident.operator)
+                ctx.store.record_audit(
+                    ident.operator,
+                    "config_override_set" if merged else "config_override_delete",
+                    target=svc,
+                    tag=clean_tag,
+                    detail=f"keys={len(merged)}",
+                    auth_source=ident.auth_source,
+                )
+                self._send_json(int(HTTPStatus.OK), {"ok": True, **saved})
+                return
+
             if path == "/api/v1/tokens":
                 op = (
                     str(body.get("operator") or ident.operator).strip() or ident.operator
@@ -1024,6 +1116,27 @@ def create_http_server(ctx: LaneBoxContext, host: str = "127.0.0.1", port: int =
                 tag_arg = urllib.parse.unquote(path.removeprefix("/api/v1/lanes/")).strip("/")
                 code, payload = ctx.runtime.teardown_lane(tag_arg, operator=ident.operator, work_dir=ctx.work_dir)
                 self._send_json(code, payload)
+                return
+
+            if path.startswith("/api/v1/config/"):
+                parts = [urllib.parse.unquote(seg).strip() for seg in path.removeprefix("/api/v1/config/").split("/")]
+                if len(parts) != 2 or not parts[0] or not parts[1]:
+                    self._send_json(int(HTTPStatus.BAD_REQUEST), {"error": "expected DELETE /api/v1/config/<service>/<tag>"})
+                    return
+                svc, clean_tag = parts
+                if not SERVICE_NAME_RE.fullmatch(svc) or not TAG_SAFE_RE.fullmatch(clean_tag) or clean_tag == "baseline":
+                    self._send_json(int(HTTPStatus.BAD_REQUEST), {"error": "invalid service or tag"})
+                    return
+                deleted = ctx.store.delete_config_override(svc, clean_tag)
+                ctx.store.record_audit(
+                    ident.operator,
+                    "config_override_delete",
+                    target=svc,
+                    tag=clean_tag,
+                    detail=f"deleted={deleted}",
+                    auth_source=ident.auth_source,
+                )
+                self._send_json(int(HTTPStatus.OK), {"ok": True, "service": svc, "tag": clean_tag, "deleted": deleted})
                 return
 
             if path.startswith("/api/v1/tokens/"):

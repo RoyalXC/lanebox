@@ -7,6 +7,7 @@
   var logsState = { service: "", tag: "" };
   var xxlState = { service: "", tag: "", runId: 0, pollTimer: null };
   var smokeState = { tag: "" };
+  var configState = { service: "", tag: "" };
 
   function el(tag, className, text) {
     var node = document.createElement(tag);
@@ -746,6 +747,24 @@
       xxlBtn.addEventListener("click", function () {
         openXxlModal(b.service, b.tag);
       });
+      var cfgBtn = el("button", "btn sm", "Config");
+      cfgBtn.type = "button";
+      cfgBtn.addEventListener("click", function () {
+        openConfigModal(b.service, b.tag);
+      });
+      var restartBtn = el("button", "btn sm", "Restart");
+      restartBtn.type = "button";
+      restartBtn.addEventListener("click", function () {
+        apiFetch("/api/v1/services/" + encodeURIComponent(b.service) + "/" + encodeURIComponent(b.tag) + "/restart", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({})
+        })
+          .then(loadAll)
+          .catch(function (err) {
+            showBanner("Restart failed: " + err.message);
+          });
+      });
       var sleepBtn = el("button", "btn sm", b.sleeping ? "Wake" : "Sleep");
       sleepBtn.type = "button";
       sleepBtn.addEventListener("click", function () {
@@ -772,12 +791,202 @@
       });
       actTd.appendChild(logsBtn);
       actTd.appendChild(xxlBtn);
+      actTd.appendChild(cfgBtn);
+      actTd.appendChild(restartBtn);
       actTd.appendChild(sleepBtn);
       actTd.appendChild(tdBtn);
       tr.appendChild(actTd);
 
       tbody.appendChild(tr);
     });
+  }
+
+  function renderFrontends(list) {
+    var tbody = document.getElementById("frontend-tbody");
+    var countEl = document.getElementById("frontend-count");
+    if (countEl) countEl.textContent = String(list.length);
+    if (!tbody) return;
+    tbody.textContent = "";
+    if (!list.length) {
+      var emptyTr = document.createElement("tr");
+      var emptyTd = el("td", "lane-meta", "No frontend lanes deployed.");
+      emptyTd.colSpan = 5;
+      emptyTr.appendChild(emptyTd);
+      tbody.appendChild(emptyTr);
+      return;
+    }
+    list.forEach(function (f) {
+      var tr = document.createElement("tr");
+      tr.appendChild(el("td", "", f.service || f.repo || "frontend"));
+      var tagTd = document.createElement("td");
+      tagTd.appendChild(el("code", "", f.tag || "-"));
+      tr.appendChild(tagTd);
+      tr.appendChild(el("td", "", (f.branch || "-") + (f.commit ? " (" + f.commit + ")" : "")));
+      tr.appendChild(el("td", "", f.expires_at || "-"));
+      var pathTd = document.createElement("td");
+      pathTd.appendChild(el("code", "", f.entry_path || f.dist_path || "-"));
+      tr.appendChild(pathTd);
+      tbody.appendChild(tr);
+    });
+  }
+
+  function openConfigModal(service, tag) {
+    var dlg = document.getElementById("config-dialog");
+    if (!dlg) return;
+    configState.service = service;
+    configState.tag = tag;
+    var pill = document.getElementById("config-target-pill");
+    if (pill) pill.textContent = service + " · " + tag;
+    var metaBox = document.getElementById("config-meta");
+    if (metaBox) metaBox.hidden = true;
+    var pre = document.getElementById("config-preview-pre");
+    if (pre) pre.textContent = "Loading overrides...";
+    dlg.showModal();
+    apiFetch("/api/v1/config/" + encodeURIComponent(service) + "/" + encodeURIComponent(tag))
+      .then(function (d) {
+        var inp = document.getElementById("config-yaml-input");
+        if (inp) inp.value = d.raw_yaml || "";
+        if (metaBox && d.updated_at) {
+          metaBox.hidden = false;
+          metaBox.textContent = "Updated by " + (d.updated_by || "-") + " at " + d.updated_at;
+        }
+        if (pre) pre.textContent = JSON.stringify(d.overrides || {}, null, 2);
+      })
+      .catch(function (err) {
+        if (pre) pre.textContent = "Load failed: " + err.message;
+      });
+  }
+
+  function saveConfigOverrides() {
+    if (!configState.service || !configState.tag) return;
+    var yamlText = String((document.getElementById("config-yaml-input") || {}).value || "");
+    var metaBox = document.getElementById("config-meta");
+    var pre = document.getElementById("config-preview-pre");
+    apiFetch("/api/v1/config/" + encodeURIComponent(configState.service) + "/" + encodeURIComponent(configState.tag), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ yaml: yamlText })
+    })
+      .then(function (d) {
+        if (metaBox) {
+          metaBox.hidden = false;
+          metaBox.textContent = "Saved overrides (" + Object.keys(d.overrides || {}).length + " key(s)). Restart container to apply.";
+        }
+        if (pre) pre.textContent = JSON.stringify(d.overrides || {}, null, 2);
+        loadAll();
+      })
+      .catch(function (err) {
+        if (metaBox) {
+          metaBox.hidden = false;
+          metaBox.textContent = "Save failed: " + err.message;
+        }
+      });
+  }
+
+  function clearConfigOverrides() {
+    if (!configState.service || !configState.tag) return;
+    var metaBox = document.getElementById("config-meta");
+    var pre = document.getElementById("config-preview-pre");
+    apiFetch("/api/v1/config/" + encodeURIComponent(configState.service) + "/" + encodeURIComponent(configState.tag), {
+      method: "DELETE"
+    })
+      .then(function () {
+        var inp = document.getElementById("config-yaml-input");
+        if (inp) inp.value = "";
+        if (metaBox) {
+          metaBox.hidden = false;
+          metaBox.textContent = "Cleared all overrides for " + configState.service + " [" + configState.tag + "].";
+        }
+        if (pre) pre.textContent = "{}";
+        loadAll();
+      })
+      .catch(function (err) {
+        if (metaBox) {
+          metaBox.hidden = false;
+          metaBox.textContent = "Clear failed: " + err.message;
+        }
+      });
+  }
+
+  function openMqModal() {
+    var dlg = document.getElementById("mq-dialog");
+    if (!dlg) return;
+    var list = document.getElementById("mq-recent-list");
+    if (list) list.textContent = "";
+    dlg.showModal();
+    apiFetch("/api/v1/mq/topics")
+      .then(function (d) {
+        var sel = document.getElementById("mq-topic-select");
+        if (!sel) return;
+        sel.textContent = "";
+        var topics = Array.isArray(d.topics) ? d.topics : Array.isArray(d.all_topics) ? d.all_topics : [];
+        topics.forEach(function (t) {
+          var opt = document.createElement("option");
+          opt.value = t;
+          opt.textContent = t;
+          sel.appendChild(opt);
+        });
+      })
+      .catch(function (err) {
+        var pre = document.getElementById("mq-result-pre");
+        if (pre) pre.textContent = "Failed loading topics: " + err.message;
+      });
+  }
+
+  function queryMqMessages() {
+    var topic = String((document.getElementById("mq-topic-select") || {}).value || "").trim();
+    var tag = String((document.getElementById("mq-tag-input") || {}).value || "").trim();
+    var pre = document.getElementById("mq-result-pre");
+    var list = document.getElementById("mq-recent-list");
+    if (!topic) return;
+    if (pre) pre.textContent = "Querying recent messages...";
+    apiFetch("/api/v1/mq/query", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ topic: topic, tag: tag, limit: 10 })
+    })
+      .then(function (d) {
+        var msgs = Array.isArray(d.messages) ? d.messages : [];
+        if (list) {
+          list.textContent = "";
+          msgs.forEach(function (m, idx) {
+            var chip = el("button", "chip", (m.msg_id || "#" + (idx + 1)));
+            chip.type = "button";
+            chip.addEventListener("click", function () {
+              var bodyEl = document.getElementById("mq-msg-body");
+              if (bodyEl) bodyEl.value = typeof m.body === "string" ? m.body : JSON.stringify(m.body || m, null, 2);
+            });
+            list.appendChild(chip);
+          });
+        }
+        if (pre) pre.textContent = JSON.stringify(d, null, 2);
+      })
+      .catch(function (err) {
+        if (pre) pre.textContent = "Query failed: " + err.message;
+      });
+  }
+
+  function replayMqMessage() {
+    var topic = String((document.getElementById("mq-topic-select") || {}).value || "").trim();
+    var tag = String((document.getElementById("mq-tag-input") || {}).value || "").trim();
+    var bodyVal = String((document.getElementById("mq-msg-body") || {}).value || "");
+    var pre = document.getElementById("mq-result-pre");
+    if (!topic || !tag) {
+      if (pre) pre.textContent = "Topic and target lane tag are required.";
+      return;
+    }
+    if (pre) pre.textContent = "Replaying message to lane " + tag + "...";
+    apiFetch("/api/v1/mq/replay", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ topic: topic, tag: tag, body: bodyVal })
+    })
+      .then(function (d) {
+        if (pre) pre.textContent = JSON.stringify(d, null, 2);
+      })
+      .catch(function (err) {
+        if (pre) pre.textContent = "Replay failed: " + err.message;
+      });
   }
 
   function renderJobs(jobs) {
@@ -865,32 +1074,39 @@
         showBanner("Health check failed: " + err.message);
       });
 
-    if (!getToken()) {
-      showBanner("Enter an API token above to inspect live lanes, backend instances, and audit logs.");
-      return;
-    }
-
     Promise.all([
       apiFetch("/api/v1/status"),
       apiFetch("/api/v1/jobs"),
-      apiFetch("/api/v1/audit?limit=25")
+      apiFetch("/api/v1/audit?limit=25"),
+      apiFetch("/api/v1/plugins").catch(function () { return null; })
     ])
       .then(function (res) {
         var st = res[0];
         var jres = res[1];
         var aud = res[2];
+        var plugs = res[3];
         configuredServices.backend = Array.isArray(st.configured_backend_services) ? st.configured_backend_services : [];
         configuredServices.frontend = Array.isArray(st.configured_frontend_services) ? st.configured_frontend_services : [];
         var opPill = document.getElementById("operator-pill");
         if (opPill) opPill.textContent = st.operator || "authenticated";
+        var mqBtn = document.getElementById("open-mq-btn");
+        if (mqBtn && plugs && Array.isArray(plugs.plugins)) {
+          var hasMq = plugs.plugins.some(function (p) { return p.plugin_id === "rocketmq" && p.enabled === "true"; });
+          mqBtn.hidden = !hasMq;
+        }
         renderOverview(st);
         renderLanes(st.lanes || []);
         renderBackends(st.backend || [], st.service_default_xmx || {});
+        renderFrontends(st.frontend || []);
         renderJobs((jres && jres.jobs) || []);
         renderAudit((aud && aud.items) || []);
       })
       .catch(function (err) {
-        showBanner("API error: " + err.message);
+        if (!getToken() && String(err.message || "").indexOf("401") >= 0) {
+          showBanner("Sign in via SSO or enter an API token above to inspect live lanes and instances.");
+        } else {
+          showBanner("API error: " + err.message);
+        }
       });
   }
 
@@ -979,6 +1195,15 @@
         runDialogSmoke();
       });
     });
+
+    document.getElementById("config-close-btn")?.addEventListener("click", function () { document.getElementById("config-dialog")?.close(); });
+    document.getElementById("config-save-btn")?.addEventListener("click", saveConfigOverrides);
+    document.getElementById("config-clear-btn")?.addEventListener("click", clearConfigOverrides);
+
+    document.getElementById("open-mq-btn")?.addEventListener("click", openMqModal);
+    document.getElementById("mq-close-btn")?.addEventListener("click", function () { document.getElementById("mq-dialog")?.close(); });
+    document.getElementById("mq-query-btn")?.addEventListener("click", queryMqMessages);
+    document.getElementById("mq-replay-btn")?.addEventListener("click", replayMqMessage);
 
     loadAll();
   });

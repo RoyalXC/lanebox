@@ -46,6 +46,7 @@ class DeployPipeline:
         force_mem: bool = False,
         allow_main: bool = False,
         run_async: bool = True,
+        options: dict[str, Any] | None = None,
     ) -> tuple[int, dict[str, Any]]:
         if kind == "backend" and self.cfg.backend_services and service not in self.cfg.backend_services:
             return int(HTTPStatus.BAD_REQUEST), {"error": f"unknown backend service: {service}"}
@@ -116,6 +117,7 @@ class DeployPipeline:
                 force_clean=force_clean,
                 force_mem=force_mem,
                 allow_main=allow_main,
+                options=dict(options) if isinstance(options, dict) else {},
             )
             if run_async:
                 t = threading.Thread(target=self._execute_job, args=(payload,), daemon=True)

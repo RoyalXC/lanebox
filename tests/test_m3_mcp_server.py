@@ -79,9 +79,9 @@ class McpStdioServerTests(unittest.TestCase):
                 responses = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
                 by_id = {r["id"]: r for r in responses}
                 self.assertEqual(by_id[1]["result"]["serverInfo"]["name"], "lanebox-mcp")
-                self.assertEqual(by_id[1]["result"]["serverInfo"]["version"], "0.4.1")
+                self.assertEqual(by_id[1]["result"]["serverInfo"]["version"], "0.5.0")
                 tool_names = [t["name"] for t in by_id[2]["result"]["tools"]]
-                self.assertEqual(len(tool_names), 18)
+                self.assertEqual(len(tool_names), 20)
                 for expected in (
                     "lane_smoke",
                     "lane_xxl_trigger",
@@ -91,6 +91,8 @@ class McpStdioServerTests(unittest.TestCase):
                     "lane_routes",
                     "lane_job_log",
                     "lane_plugins",
+                    "lane_config_get",
+                    "lane_config_set",
                 ):
                     self.assertIn(expected, tool_names)
 

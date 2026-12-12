@@ -4,6 +4,25 @@ All notable changes to LaneBox are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-13
+
+### Added
+
+- **Per-`(service, tag)` Spring Config Overrides (`SQLiteStore`, `/api/v1/config/*`, `lanectl config`, MCP `lane_config_get`/`lane_config_set`)**:
+  - Added `config_overrides` SQLite table and CRUD methods on `SQLiteStore`.
+  - Extended `SpringConfigProxyAdapter` with `flatten_config_dict` and `inject_overrides`; `/internal/config-proxy/` and `/internal/config-proxy-svc/` now transparently merge per-lane YAML / key-value overrides alongside tag-routing properties.
+- **Unpacked Artifact `@XxlJob` Scanning & Cold-Start Executor Support**:
+  - Updated `scan_artifact_xxl_handlers` to also scan `BOOT-INF/lib/*.jar` inside both unpacked directories and fat JARs, using a fast `b"XxlJob"` pre-filter and skipping standard framework library prefixes.
+  - Added cold-start `accessToken` lookup from upstream config center (`config_proxy.upstream_url/<service>/<default_profile>`) with negative caching and `adapters.xxl_job.artifact_roots` template fallback.
+- **Service Restart & Dashboard / Extension Parity**:
+  - Added `DockerRuntimeDriver.restart_service` and `POST /api/v1/services/<service>/<tag>/restart`.
+  - Upgraded the Web Dashboard (`index.html`, `app.js`) with per-service **Config Overrides**, **Restart**, **Frontend Lanes** table, and integrated **MQ Workbench** modal, plus auto-load for cookie/SSO sessions.
+  - Added `plugins.extra_dashboard_scripts` in `lanebox.yaml` so custom UI overlays (SSO login bar, custom diagnostics) load automatically inside `/`, `/index.html`, and `/lanebox`.
+
+### Changed
+
+- Bumped LaneBox core, CLI, MCP server, and `spring-lane-starter` to `0.5.0` (20 MCP tools).
+
 ## [0.4.1] - 2026-12-13
 
 ### Added

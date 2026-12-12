@@ -536,6 +536,39 @@ def cmd_gc(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_config(args: argparse.Namespace) -> int:
+    url, token = get_conn(args.url)
+    svc = str(args.service).strip()
+    tag = normalize_tag(args.tag)
+    ep = f"/api/v1/config/{urllib.parse.quote(svc)}/{urllib.parse.quote(tag)}"
+    if args.clear:
+        data = api_call(url, token, "DELETE", ep)
+    elif args.yaml_file or args.set:
+        body: dict[str, Any] = {}
+        if args.yaml_file:
+            body["yaml"] = Path(args.yaml_file).expanduser().read_text(encoding="utf-8")
+        if args.set:
+            ov: dict[str, str] = {}
+            for item in args.set:
+                if "=" not in item:
+                    raise CliError(f"Expected KEY=VALUE for --set, got {item!r}", exit_code=2)
+                k, v = item.split("=", 1)
+                ov[k.strip()] = v
+            body["overrides"] = ov
+        data = api_call(url, token, "POST", ep, body=body)
+    else:
+        data = api_call(url, token, "GET", ep)
+
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+    else:
+        ov_map = data.get("overrides") or {}
+        print(f"Config overrides for {svc} [{tag}]: {len(ov_map)} key(s)")
+        for k, v in sorted(ov_map.items()):
+            print(f"  {k} = {v}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="lanectl", description="LaneBox CLI client")
     parser.add_argument("--url", help="Override LANEBOX_URL")
@@ -701,6 +734,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_gc = sub.add_parser("gc", help="Run artifact disk quota garbage collection (admin only)")
     p_gc.add_argument("--json", action="store_true")
     p_gc.set_defaults(func=cmd_gc)
+
+    p_cfg = sub.add_parser("config", help="Get, set, or clear Spring Config overrides for a lane service")
+    p_cfg.add_argument("--service", required=True)
+    p_cfg.add_argument("--tag", required=True)
+    p_cfg.add_argument("--yaml-file", help="YAML file containing Spring overrides")
+    p_cfg.add_argument("--set", action="append", help="Set KEY=VALUE override (repeatable)")
+    p_cfg.add_argument("--clear", action="store_true", help="Delete all overrides for this service+tag")
+    p_cfg.add_argument("--json", action="store_true")
+    p_cfg.set_defaults(func=cmd_config)
 
     return parser
 

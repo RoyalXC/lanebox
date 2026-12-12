@@ -22,6 +22,33 @@ class ConfigRewriteRule:
     rewrite: str
 
 
+def flatten_config_dict(data: Any, prefix: str = "") -> dict[str, str]:
+    """Flatten nested YAML dicts/lists into dotted/indexed Spring property key-value strings."""
+    out: dict[str, str] = {}
+    if data is None:
+        return out
+    if isinstance(data, dict):
+        for raw_k, raw_v in data.items():
+            k = str(raw_k).strip()
+            if not k:
+                continue
+            next_prefix = f"{prefix}.{k}" if prefix else k
+            out.update(flatten_config_dict(raw_v, next_prefix))
+        return out
+    if isinstance(data, (list, tuple)):
+        if not prefix:
+            return out
+        for idx, item in enumerate(data):
+            out.update(flatten_config_dict(item, f"{prefix}[{idx}]"))
+        return out
+    if prefix:
+        if isinstance(data, bool):
+            out[prefix] = "true" if data else "false"
+        else:
+            out[prefix] = str(data)
+    return out
+
+
 class SpringConfigProxyAdapter:
     """Rewrites upstream configuration properties so lane containers bind cleanly to local proxies."""
 
@@ -82,4 +109,28 @@ class SpringConfigProxyAdapter:
                 src_copy["source"] = self.rewrite_properties(str_kv, service=service, tag=tag)
             new_sources.append(src_copy)
         cloned["propertySources"] = new_sources
+        return cloned
+
+    @staticmethod
+    def inject_overrides(
+        payload: dict[str, Any],
+        *,
+        service: str,
+        tag: str,
+        overrides: dict[str, str],
+    ) -> dict[str, Any]:
+        """Prepend high-priority per-(service, tag) overrides to `propertySources`."""
+        clean_ov = {str(k).strip(): str(v) for k, v in (overrides or {}).items() if str(k).strip()}
+        if not clean_ov:
+            return payload
+        cloned = dict(payload)
+        sources = list(cloned.get("propertySources") or []) if isinstance(cloned.get("propertySources"), list) else []
+        sources.insert(
+            0,
+            {
+                "name": f"lanebox-override:{service}:{tag}",
+                "source": clean_ov,
+            },
+        )
+        cloned["propertySources"] = sources
         return cloned

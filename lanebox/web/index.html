@@ -31,6 +31,7 @@
         <input id="token-input" class="input" type="password" placeholder="API Token (Bearer / lbt_...)" aria-label="API Token">
         <button id="save-token-btn" class="btn" type="button">Connect</button>
         <button id="open-deploy-btn" class="btn primary" type="button">+ Deploy</button>
+        <button id="open-mq-btn" class="btn" type="button" hidden>MQ Replay</button>
         <button id="open-tokens-btn" class="btn" type="button">Tokens</button>
         <button id="refresh-btn" class="btn" type="button">Refresh</button>
         <button id="theme-toggle-btn" class="btn" type="button" title="Toggle Dark / Light theme">Theme</button>
@@ -74,6 +75,27 @@
             </tr>
           </thead>
           <tbody id="backend-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel" aria-labelledby="frontend-title">
+      <div class="panel-head">
+        <h2 id="frontend-title">Frontend Lanes &amp; Static Assets</h2>
+        <span id="frontend-count" class="badge">0</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Service</th>
+              <th>Lane Tag</th>
+              <th>Branch / Commit</th>
+              <th>Expires</th>
+              <th>Entry / Path</th>
+            </tr>
+          </thead>
+          <tbody id="frontend-tbody"></tbody>
         </table>
       </div>
     </section>
@@ -294,6 +316,53 @@
             <tbody id="tokens-tbody"></tbody>
           </table>
         </div>
+      </div>
+    </dialog>
+
+    <dialog id="config-dialog" class="modal-dialog" aria-labelledby="config-dialog-title">
+      <div class="dialog-head">
+        <div class="dialog-head-left">
+          <h3 id="config-dialog-title">Spring Config Overrides</h3>
+          <span id="config-target-pill" class="meta-pill">-</span>
+        </div>
+        <button id="config-close-btn" class="btn sm" type="button">Close</button>
+      </div>
+      <div class="dialog-body">
+        <div class="field field-full">
+          <label for="config-yaml-input">YAML Overrides (applied ahead of upstream Config Server)</label>
+          <textarea id="config-yaml-input" class="input" rows="8" placeholder="feature:&#10;  flag: true"></textarea>
+        </div>
+        <div class="dialog-toolbar" style="justify-content: flex-end;">
+          <button id="config-clear-btn" class="btn danger" type="button">Clear Overrides</button>
+          <button id="config-save-btn" class="btn primary" type="button">Save Overrides</button>
+        </div>
+        <div id="config-meta" class="summary-box" hidden></div>
+        <pre id="config-preview-pre" class="log-pre">Loading overrides...</pre>
+      </div>
+    </dialog>
+
+    <dialog id="mq-dialog" class="modal-dialog" aria-labelledby="mq-dialog-title">
+      <div class="dialog-head">
+        <div class="dialog-head-left">
+          <h3 id="mq-dialog-title">MQ Workbench &amp; Lane Replay</h3>
+        </div>
+        <button id="mq-close-btn" class="btn sm" type="button">Close</button>
+      </div>
+      <div class="dialog-body">
+        <div class="dialog-toolbar">
+          <select id="mq-topic-select" class="input" aria-label="MQ Topic" style="flex: 1; min-width: 180px;"></select>
+          <input id="mq-tag-input" class="input" type="text" placeholder="Target lane tag (e.g. feat-a)">
+          <button id="mq-query-btn" class="btn" type="button">Query Recent</button>
+        </div>
+        <div id="mq-recent-list" class="chip-list"></div>
+        <div class="field field-full">
+          <label for="mq-msg-body">Message Body (JSON / text)</label>
+          <textarea id="mq-msg-body" class="input" rows="5" placeholder='{"orderId":"1001"}'></textarea>
+        </div>
+        <div class="dialog-toolbar" style="justify-content: flex-end;">
+          <button id="mq-replay-btn" class="btn primary" type="button">Replay to Lane</button>
+        </div>
+        <pre id="mq-result-pre" class="log-pre">Select a topic to query or replay a message with lane routing metadata...</pre>
       </div>
     </dialog>
   </div>

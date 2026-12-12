@@ -14,6 +14,8 @@ plugins:
     - "/__lanebox_ext/auth-bridge.js"
   extra_body_scripts:
     - "/__lanebox_ext/custom-panel.js"
+  extra_dashboard_scripts:
+    - "/__lanebox_ext/sso-bridge.js"
   extra_nginx_includes:
     - "/etc/lanebox/nginx-custom/*.conf"
 ```
@@ -111,10 +113,12 @@ adapters:
   - `GET /api/v1/logs/<service>/<tag>/stream`
 - Configure `adapters.rocketmq.replay_api_url` or `adapters.rocketmq.tool_command` to enable `GET /api/v1/mq/topics`, `POST /api/v1/mq/query`, and `POST /api/v1/mq/replay`.
 
-### Configurable Container Prefix & Dedicated `/lanebox` UI Mount (`v0.4.1`)
+### Configurable Container Prefix, Dedicated `/lanebox` UI & Dashboard Script Injection (`v0.4.1` – `v0.5.0`)
 
 - Set `cluster.container_prefix` (default `lanebox`, pattern `^[a-z0-9][a-z0-9-]{0,31}$`) so `DockerRuntimeDriver` and `NodeScheduler` count and manage containers matching existing platform prefixes cleanly.
 - The LaneBox Web UI is always reachable at `/lanebox` (and `/` unless overridden via `register_http_override`).
+- Configure `plugins.extra_dashboard_scripts` to inject plugin JS modules directly into the LaneBox Control Plane dashboard (`/` and `/lanebox`).
+- Manage per-`(service, tag)` Spring Cloud Config overrides via `/api/v1/config/<service>/<tag>`, `lanectl config`, the Dashboard **Config** dialog, and MCP `lane_config_get` / `lane_config_set` (**20 MCP tools**), automatically injected at top priority by `/internal/config-proxy/` and `/internal/config-proxy-svc/`.
 
 ## 4. Minimal Enterprise Plugin Example
 

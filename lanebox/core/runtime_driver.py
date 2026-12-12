@@ -137,6 +137,31 @@ class DockerRuntimeDriver:
         self.store.record_audit(operator, "service_wake", target=service, tag=tag, node_id=node.id, detail="container started")
         return int(HTTPStatus.OK), {"ok": True, "service": service, "tag": tag, "container": cname, "sleeping": False}
 
+    def restart_service(self, service: str, tag: str, *, operator: str = "unknown") -> tuple[int, dict[str, Any]]:
+        err = self._validate_target(service, tag)
+        if err:
+            return err
+        inst = self.instances.read()
+        meta = (inst.get("backend") or {}).get(f"{service}:{tag}")
+        if not isinstance(meta, dict):
+            return int(HTTPStatus.NOT_FOUND), {"error": f"instance not found: {service}:{tag}"}
+        node = self._find_node(str(meta.get("node_id") or meta.get("node") or "node-1"))
+        assert node is not None
+        cname = self.resolve_container_name(service, tag, meta)
+        proc = self.run_on_node(node, ["docker", "restart", "-t", "10", cname], timeout=45)
+        if proc.returncode != 0:
+            return int(HTTPStatus.INTERNAL_SERVER_ERROR), {"error": proc.stderr.strip() or "docker restart failed"}
+
+        def _mark(d: dict[str, Any]) -> None:
+            m = (d.get("backend") or {}).get(f"{service}:{tag}")
+            if isinstance(m, dict):
+                m.pop("sleeping", None)
+                m["container_status"] = "Up (restarted)"
+
+        self.instances.update(_mark)
+        self.store.record_audit(operator, "service_restart", target=service, tag=tag, node_id=node.id, detail="container restarted")
+        return int(HTTPStatus.OK), {"ok": True, "service": service, "tag": tag, "container": cname, "restarted": True}
+
     def fetch_logs(
         self,
         service: str,
