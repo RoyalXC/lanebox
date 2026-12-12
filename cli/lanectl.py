@@ -342,6 +342,120 @@ def cmd_xxl_kill(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_deploy(args: argparse.Namespace) -> int:
+    url, token = get_conn(args.url)
+    body: dict[str, object] = {
+        "kind": args.kind,
+        "service": args.service,
+        "branch": args.branch,
+        "if_running": args.if_running,
+        "force_clean": bool(args.force_clean),
+        "force_mem": bool(args.force_mem),
+        "allow_main": bool(args.allow_main),
+    }
+    if args.tag:
+        body["tag"] = normalize_tag(args.tag)
+    if args.xmx:
+        body["jvm_xmx"] = args.xmx
+    if args.node_id:
+        body["node_id"] = args.node_id
+    data = api_call(url, token, "POST", "/api/v1/deploy", body=body)
+    job = data.get("job") or {}
+    if not args.wait:
+        if args.json:
+            print(json.dumps(data, ensure_ascii=False, indent=2))
+        else:
+            print(f"Queued job_id={job.get('job_id')} target={job.get('service')} tag={job.get('tag')}")
+        return 0
+
+    job_id = str(job.get("job_id") or "")
+    deadline = time.monotonic() + float(args.timeout or 300.0)
+    last_stage = ""
+    while True:
+        res = api_call(url, token, "GET", f"/api/v1/jobs/{urllib.parse.quote(job_id)}")
+        cur = res.get("job") or {}
+        st = str(cur.get("status") or "").lower()
+        stage = str(cur.get("stage") or "")
+        if stage != last_stage and not args.json:
+            print(f"[{job_id}] status={st} stage={stage}")
+            last_stage = stage
+        if st in ("succeeded", "failed", "cancelled"):
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            elif cur.get("failure_summary"):
+                print(f"Summary: {cur.get('failure_summary')}", file=sys.stderr)
+            return 0 if st == "succeeded" else (4 if st == "cancelled" else 3)
+        if time.monotonic() >= deadline:
+            raise CliError(f"Timeout waiting for deploy job {job_id}", exit_code=5)
+        time.sleep(1.0)
+
+
+def cmd_teardown(args: argparse.Namespace) -> int:
+    url, token = get_conn(args.url)
+    tag = normalize_tag(args.tag)
+    if args.service:
+        path = f"/api/v1/services/{urllib.parse.quote(args.service)}/{urllib.parse.quote(tag)}"
+    else:
+        path = f"/api/v1/lanes/{urllib.parse.quote(tag)}"
+    data = api_call(url, token, "DELETE", path, timeout=60)
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+    else:
+        print(f"Teardown complete for tag={tag}" + (f" service={args.service}" if args.service else ""))
+    return 0
+
+
+def cmd_nodes(args: argparse.Namespace) -> int:
+    url, token = get_conn(args.url)
+    q = "?refresh=1" if args.refresh else ""
+    data = api_call(url, token, "GET", f"/api/v1/nodes{q}")
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+    else:
+        for n in data.get("nodes") or []:
+            print(
+                f"  - {n.get('node_id')} ({n.get('ip')}) | healthy={n.get('healthy')} | "
+                f"free_mem={n.get('mem_available_mb')}MB | containers={n.get('container_count')}/{n.get('max_containers')}"
+            )
+    return 0
+
+
+def cmd_tokens(args: argparse.Namespace) -> int:
+    url, token = get_conn(args.url)
+    if args.action == "list":
+        data = api_call(url, token, "GET", "/api/v1/tokens")
+        if args.json:
+            print(json.dumps(data, ensure_ascii=False, indent=2))
+        else:
+            for t in data.get("tokens") or []:
+                st = "revoked" if t.get("revoked_at") else "active"
+                print(f"  - {t.get('token_id')} | {t.get('token_prefix')}... | {t.get('operator')} | {st} | {t.get('label')}")
+        return 0
+    if args.action == "issue":
+        body: dict[str, object] = {}
+        if args.operator:
+            body["operator"] = args.operator
+        if args.label:
+            body["label"] = args.label
+        data = api_call(url, token, "POST", "/api/v1/tokens", body=body)
+        if args.json:
+            print(json.dumps(data, ensure_ascii=False, indent=2))
+        else:
+            ti = data.get("token_info") or {}
+            print(f"Issued token_id={ti.get('token_id')} operator={ti.get('operator')} token={ti.get('token')}")
+        return 0
+    if args.action == "revoke":
+        if not args.token_id:
+            raise CliError("--token-id is required for --action revoke", exit_code=2)
+        data = api_call(url, token, "DELETE", f"/api/v1/tokens/{urllib.parse.quote(args.token_id)}")
+        if args.json:
+            print(json.dumps(data, ensure_ascii=False, indent=2))
+        else:
+            print(f"Revoked token_id={args.token_id}")
+        return 0
+    raise CliError(f"Unsupported tokens action: {args.action}", exit_code=2)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="lanectl", description="LaneBox CLI client")
     parser.add_argument("--url", help="Override LANEBOX_URL")
@@ -453,6 +567,41 @@ def build_parser() -> argparse.ArgumentParser:
     p_xk.add_argument("--run-id", type=int)
     p_xk.add_argument("--json", action="store_true")
     p_xk.set_defaults(func=cmd_xxl_kill)
+
+    p_dp = sub.add_parser("deploy", help="Submit a service deployment into a swimlane")
+    p_dp.add_argument("--service", required=True)
+    p_dp.add_argument("--branch", required=True)
+    p_dp.add_argument("--kind", default="backend", choices=["backend", "frontend"])
+    p_dp.add_argument("--tag")
+    p_dp.add_argument("--xmx")
+    p_dp.add_argument("--node-id")
+    p_dp.add_argument("--if-running", default="queue", choices=["queue", "reject", "supersede"])
+    p_dp.add_argument("--force-clean", action="store_true")
+    p_dp.add_argument("--force-mem", action="store_true")
+    p_dp.add_argument("--allow-main", action="store_true")
+    p_dp.add_argument("--wait", action="store_true")
+    p_dp.add_argument("--timeout", type=float, default=300.0)
+    p_dp.add_argument("--json", action="store_true")
+    p_dp.set_defaults(func=cmd_deploy)
+
+    p_td = sub.add_parser("teardown", help="Remove containers and state for a lane or single service")
+    p_td.add_argument("--tag", required=True)
+    p_td.add_argument("--service")
+    p_td.add_argument("--json", action="store_true")
+    p_td.set_defaults(func=cmd_teardown)
+
+    p_nd = sub.add_parser("nodes", help="Inspect worker node free memory and container headroom")
+    p_nd.add_argument("--refresh", action="store_true")
+    p_nd.add_argument("--json", action="store_true")
+    p_nd.set_defaults(func=cmd_nodes)
+
+    p_tk = sub.add_parser("tokens", help="List, issue, or revoke personal API tokens")
+    p_tk.add_argument("--action", default="list", choices=["list", "issue", "revoke"])
+    p_tk.add_argument("--operator")
+    p_tk.add_argument("--label", default="")
+    p_tk.add_argument("--token-id")
+    p_tk.add_argument("--json", action="store_true")
+    p_tk.set_defaults(func=cmd_tokens)
 
     return parser
 

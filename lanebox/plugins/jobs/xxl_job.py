@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import re
 import struct
@@ -351,3 +352,64 @@ def parse_xxl_log_outcome(log_content: str) -> tuple[str | None, int | None, str
     if fallback is not None:
         return fallback
     return None, None, ""
+
+
+def find_listening_tcp_ports_for_pid(pid: int) -> list[int]:
+    """Resolve listening TCP ports owned by `pid` (and child tasks) on Linux via `/proc`."""
+    if pid <= 0 or not Path(f"/proc/{pid}").exists():
+        return []
+    inodes: set[str] = set()
+    queue = [int(pid)]
+    visited: set[int] = set()
+    while queue:
+        cur = queue.pop(0)
+        if cur in visited or cur <= 0:
+            continue
+        visited.add(cur)
+        fd_dir = Path(f"/proc/{cur}/fd")
+        try:
+            for fd_entry in fd_dir.iterdir():
+                try:
+                    target = os.readlink(fd_entry)
+                except OSError:
+                    continue
+                if target.startswith("socket:[") and target.endswith("]"):
+                    inodes.add(target[8:-1])
+        except OSError:
+            pass
+        task_dir = Path(f"/proc/{cur}/task")
+        try:
+            for t_entry in task_dir.iterdir():
+                children_file = t_entry / "children"
+                try:
+                    for raw_cid in children_file.read_text(encoding="utf-8", errors="ignore").split():
+                        if raw_cid.isdigit():
+                            queue.append(int(raw_cid))
+                except OSError:
+                    continue
+        except OSError:
+            pass
+    if not inodes:
+        return []
+    ports: set[int] = set()
+    for tcp_file in (Path("/proc/net/tcp"), Path("/proc/net/tcp6")):
+        try:
+            lines = tcp_file.read_text(encoding="utf-8", errors="ignore").splitlines()[1:]
+        except OSError:
+            continue
+        for line in lines:
+            cols = line.split()
+            if len(cols) < 10:
+                continue
+            local_addr = cols[1]
+            state = cols[3].upper()
+            inode = cols[9]
+            if state != "0A" or inode not in inodes or ":" not in local_addr:
+                continue
+            try:
+                pnum = int(local_addr.rsplit(":", 1)[1], 16)
+                if 1 <= pnum <= 65535:
+                    ports.add(pnum)
+            except ValueError:
+                continue
+    return sorted(ports)

@@ -4,15 +4,18 @@ from __future__ import annotations
 
 from http import HTTPStatus
 import json
+import os
 from pathlib import Path
+import threading
 import time
 from typing import Any
 import urllib.request
 
-from ..config import LaneBoxConfig
+from ..config import ClusterNodeConfig, LaneBoxConfig
 from ..plugins.jobs import (
     HANDLER_NAME_RE,
     fetch_executor_log,
+    find_listening_tcp_ports_for_pid,
     handler_to_job_id,
     is_synthetic_log_id,
     kill_executor_job,
@@ -32,27 +35,95 @@ from .smoke_probe import TAG_SAFE_RE
 class XxlJobCoordinator:
     """Bridges LaneBox API, SQLite runs/executors, artifact scanning, and executor HTTP calls."""
 
-    def __init__(self, cfg: LaneBoxConfig, store: SQLiteStore, instances: InstancesRepo) -> None:
+    def __init__(
+        self,
+        cfg: LaneBoxConfig,
+        store: SQLiteStore,
+        instances: InstancesRepo,
+        *,
+        runtime: Any = None,
+    ) -> None:
         self.cfg = cfg
         self.store = store
         self.instances = instances
+        self.runtime = runtime
+        self._token_lock = threading.Lock()
+        self._access_tokens: dict[tuple[str, str], str] = {}
 
-    def _resolve_executor(self, service: str, tag: str) -> tuple[bool, str, int, str]:
+    def cache_access_token(self, service: str, tag: str, token: str) -> None:
+        tok = str(token or "").strip()
+        if not tok:
+            return
+        with self._token_lock:
+            self._access_tokens[(service, tag)] = tok
+
+    def _resolve_access_token(self, service: str, tag: str) -> str:
+        with self._token_lock:
+            cached = self._access_tokens.get((service, tag), "")
+        if cached:
+            return cached
+        xxl_cfg = self.cfg.adapters.get("xxl_job") or {}
+        env_name = str(xxl_cfg.get("access_token_env") or "").strip()
+        if env_name:
+            val = str(os.environ.get(env_name) or "").strip()
+            if val:
+                return val
+        return str(xxl_cfg.get("access_token") or "").strip()
+
+    def _discover_port_by_pid(self, service: str, tag: str, meta: dict[str, Any], access_token: str) -> tuple[str, int]:
+        if self.runtime is None or meta.get("sleeping"):
+            return "", 0
+        node_id = str(meta.get("node_id") or "node-1")
+        nodes = list(self.cfg.cluster.nodes) or [ClusterNodeConfig(id="node-1")]
+        node = next((n for n in nodes if n.id == node_id), nodes[0])
+        is_remote = node.mode == "ssh" and node.ip and node.ip not in ("127.0.0.1", "localhost")
+        host = node.ip if is_remote else "127.0.0.1"
+        cname = self.runtime.resolve_container_name(service, tag, meta)
+        try:
+            proc = self.runtime.run_on_node(node, ["docker", "inspect", "--format", "{{.State.Pid}}", cname], timeout=6)
+        except Exception:
+            return "", 0
+        if proc.returncode != 0:
+            return "", 0
+        raw_pid = (proc.stdout or "").strip()
+        if not raw_pid.isdigit() or int(raw_pid) <= 0:
+            return "", 0
+        pid = int(raw_pid)
+        ports: list[int] = []
+        if not is_remote:
+            ports = find_listening_tcp_ports_for_pid(pid)
+        http_port = int(meta.get("http_port") or 0)
+        ordered = sorted(
+            [p for p in ports if p != http_port],
+            key=lambda p: (0 if 9999 <= p <= 10100 else 1, p),
+        )
+        for p in ordered:
+            if probe_executor_beat(host, p, access_token=access_token, timeout=1.5):
+                self.store.upsert_xxl_executor(service, tag, host, p, service)
+                return host, p
+        return "", 0
+
+    def _resolve_executor(self, service: str, tag: str, *, refresh: bool = False) -> tuple[bool, str, int, str]:
         inst = self.instances.read()
         meta = (inst.get("backend") or {}).get(f"{service}:{tag}") or {}
         host = str(meta.get("xxl_host") or meta.get("executor_host") or "127.0.0.1")
         port = int(meta.get("xxl_port") or 0)
         source = "instance" if port else ""
-        if port <= 0:
+        if port <= 0 and not refresh:
             rec = self.store.get_xxl_executor(service, tag)
             if rec and int(rec.get("port") or 0) > 0:
                 host = str(rec.get("host") or host)
                 port = int(rec["port"])
                 source = "proxy"
-        online = port > 0 and probe_executor_beat(host, port)
+        tok = self._resolve_access_token(service, tag)
+        online = port > 0 and probe_executor_beat(host, port, access_token=tok)
+        if (not online or refresh) and isinstance(meta, dict):
+            d_host, d_port = self._discover_port_by_pid(service, tag, meta, tok)
+            if d_port > 0:
+                host, port, source, online = d_host, d_port, "pid_probe", True
         return online, host, port, source
 
-    def list_handlers(self, service: str, tag: str, *, q: str = "") -> tuple[int, dict[str, Any]]:
+    def list_handlers(self, service: str, tag: str, *, q: str = "", refresh: bool = False) -> tuple[int, dict[str, Any]]:
         if not TAG_SAFE_RE.fullmatch(tag) or tag == "baseline":
             return int(HTTPStatus.BAD_REQUEST), {"error": f"invalid tag: {tag}"}
         inst = self.instances.read()
@@ -60,7 +131,7 @@ class XxlJobCoordinator:
         if not isinstance(meta, dict):
             return int(HTTPStatus.NOT_FOUND), {"error": f"instance not found: {service}:{tag}"}
 
-        online, host, port, source = self._resolve_executor(service, tag)
+        online, host, port, source = self._resolve_executor(service, tag, refresh=refresh)
         artifact_raw = str(meta.get("artifact_path") or "").strip()
         handlers = scan_artifact_xxl_handlers(Path(artifact_raw)) if artifact_raw else []
         ql = q.strip().lower()
@@ -91,6 +162,7 @@ class XxlJobCoordinator:
         if not online or port <= 0:
             return int(HTTPStatus.SERVICE_UNAVAILABLE), {"error": f"XXL-JOB executor offline for {service}:{tag}"}
 
+        tok = self._resolve_access_token(service, tag)
         job_id = handler_to_job_id(handler)
         params = str(body.get("params") or "")
         strategy = str(body.get("block_strategy") or "SERIAL_EXECUTION")
@@ -108,13 +180,14 @@ class XxlJobCoordinator:
             timeout_sec=timeout_sec,
             log_id=int(run["log_id"]),
             log_date_time=log_dt_ms,
+            access_token=tok,
         )
         resp_code = int((resp_body or {}).get("code") or 0) if isinstance(resp_body, dict) else 0
         if http_code == 200 and resp_code == 200:
             self.store.record_audit(operator, "xxl_job_trigger", target=f"{service}:{handler}", tag=tag, detail=f"run_id={run['run_id']}", auth_source=auth_source)
             return int(HTTPStatus.OK), {"ok": True, "run": run}
 
-        err_msg = sanitize_xxl_error(str((resp_body or {}).get("msg") or f"trigger failed (http={http_code}, code={resp_code})"))
+        err_msg = sanitize_xxl_error(str((resp_body or {}).get("msg") or f"trigger failed (http={http_code}, code={resp_code})"), access_token=tok)
         updated = self.store.update_xxl_job_run(int(run["run_id"]), status="failed", handle_code=500, handle_msg=err_msg, finished_at=now_iso())
         return int(HTTPStatus.BAD_GATEWAY), {"error": err_msg, "run": updated or run}
 
@@ -124,6 +197,7 @@ class XxlJobCoordinator:
         if run is None:
             return int(HTTPStatus.NOT_FOUND), {"error": f"run_id {run_id} not found"}
 
+        tok = self._resolve_access_token(service, tag)
         online, host, port, _ = self._resolve_executor(service, tag)
         content = ""
         to_line = from_line
@@ -131,7 +205,14 @@ class XxlJobCoordinator:
         is_end = run["status"] != "running"
         log_warning = ""
         if online and port > 0:
-            hcode, body = fetch_executor_log(host, port, log_id=int(run["log_id"]), log_date_time=int(time.time() * 1000), from_line_num=from_line)
+            hcode, body = fetch_executor_log(
+                host,
+                port,
+                log_id=int(run["log_id"]),
+                log_date_time=int(time.time() * 1000),
+                from_line_num=from_line,
+                access_token=tok,
+            )
             if hcode == 200 and isinstance(body, dict) and int(body.get("code") or 0) == 200:
                 c = body.get("content") or {}
                 content = str(c.get("logContent") or "")
@@ -140,10 +221,10 @@ class XxlJobCoordinator:
                 if c.get("isEnd"):
                     is_end = True
             else:
-                log_warning = str((body or {}).get("msg") or "failed to fetch log")
+                log_warning = sanitize_xxl_error(str((body or {}).get("msg") or "failed to fetch log"), access_token=tok)
 
             if run["status"] == "running":
-                idle_code, idle_body = probe_executor_idle(host, port, job_id=handler_to_job_id(run["handler"]))
+                idle_code, idle_body = probe_executor_idle(host, port, job_id=handler_to_job_id(run["handler"]), access_token=tok)
                 if idle_code == 200 and isinstance(idle_body, dict) and int(idle_body.get("code") or 0) == 200:
                     st, hcode_res, hmsg = parse_xxl_log_outcome(content)
                     run = self.store.update_xxl_job_run(
@@ -177,11 +258,12 @@ class XxlJobCoordinator:
                 if int(r["run_id"]) == run_id:
                     handler = str(r["handler"])
                     break
+        tok = self._resolve_access_token(service, tag)
         online, host, port, _ = self._resolve_executor(service, tag)
         if not online or port <= 0:
             return int(HTTPStatus.SERVICE_UNAVAILABLE), {"error": f"XXL-JOB executor offline for {service}:{tag}"}
         job_id = handler_to_job_id(handler)
-        hcode, rbody = kill_executor_job(host, port, job_id=job_id)
+        hcode, rbody = kill_executor_job(host, port, job_id=job_id, access_token=tok)
         rcode = int((rbody or {}).get("code") or 0) if isinstance(rbody, dict) else 0
         if hcode == 200 and rcode == 200:
             if run_id > 0:
@@ -190,7 +272,7 @@ class XxlJobCoordinator:
                 updated = self.store.mark_latest_running_xxl_run_killed(service, tag, handler)
             self.store.record_audit(operator, "xxl_job_kill", target=f"{service}:{handler}", tag=tag, auth_source=auth_source)
             return int(HTTPStatus.OK), {"ok": True, "handler": handler, "job_id": job_id, "run": updated}
-        return int(HTTPStatus.BAD_GATEWAY), {"error": sanitize_xxl_error(str((rbody or {}).get("msg") or "kill failed"))}
+        return int(HTTPStatus.BAD_GATEWAY), {"error": sanitize_xxl_error(str((rbody or {}).get("msg") or "kill failed"), access_token=tok)}
 
     def handle_proxy_request(self, service: str, tag: str, action: str, payload: Any) -> tuple[int, dict[str, Any]]:
         """Handle loopback `/internal/xxl-proxy/<svc>/<tag>/api/<action>` calls cleanly."""

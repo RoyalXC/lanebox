@@ -2,6 +2,7 @@
 
 from .xxl_job import (
     HANDLER_NAME_RE,
+    find_listening_tcp_ports_for_pid,
     handler_to_job_id,
     is_synthetic_log_id,
     kill_executor_job,
@@ -19,6 +20,7 @@ from .xxl_job import (
 __all__ = [
     "HANDLER_NAME_RE",
     "fetch_executor_log",
+    "find_listening_tcp_ports_for_pid",
     "handler_to_job_id",
     "is_synthetic_log_id",
     "kill_executor_job",

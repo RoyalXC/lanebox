@@ -30,7 +30,9 @@
       <div class="controls">
         <input id="token-input" class="input" type="password" placeholder="API Token (Bearer / lbt_...)" aria-label="API Token">
         <button id="save-token-btn" class="btn" type="button">Connect</button>
-        <button id="refresh-btn" class="btn primary" type="button">Refresh</button>
+        <button id="open-deploy-btn" class="btn primary" type="button">+ Deploy</button>
+        <button id="open-tokens-btn" class="btn" type="button">Tokens</button>
+        <button id="refresh-btn" class="btn" type="button">Refresh</button>
         <button id="theme-toggle-btn" class="btn" type="button" title="Toggle Dark / Light theme">Theme</button>
       </div>
     </header>
@@ -91,6 +93,7 @@
               <th>Status / Stage</th>
               <th>Operator</th>
               <th>Updated</th>
+              <th>Actions</th>
             </tr>
           </thead>
           <tbody id="jobs-tbody"></tbody>
@@ -205,6 +208,92 @@
         </div>
         <div id="smoke-meta" class="summary-box" hidden></div>
         <pre id="smoke-pre" class="log-pre">Click "Run Smoke" to probe through the edge ingress...</pre>
+      </div>
+    </dialog>
+
+    <dialog id="deploy-dialog" class="modal-dialog" aria-labelledby="deploy-dialog-title">
+      <div class="dialog-head">
+        <div class="dialog-head-left">
+          <h3 id="deploy-dialog-title">Deploy Service to Swimlane</h3>
+        </div>
+        <button id="deploy-close-btn" class="btn sm" type="button">Close</button>
+      </div>
+      <div class="dialog-body">
+        <div class="form-grid">
+          <div class="field">
+            <label for="deploy-kind">Kind</label>
+            <select id="deploy-kind" class="input">
+              <option value="backend">backend</option>
+              <option value="frontend">frontend</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="deploy-service">Service</label>
+            <select id="deploy-service" class="input"></select>
+          </div>
+          <div class="field">
+            <label for="deploy-branch">Git Branch</label>
+            <input id="deploy-branch" class="input" type="text" placeholder="feat/order-discount">
+          </div>
+          <div class="field">
+            <label for="deploy-tag">Lane Tag (optional)</label>
+            <input id="deploy-tag" class="input" type="text" placeholder="Auto-normalized from branch">
+          </div>
+          <div class="field">
+            <label for="deploy-xmx">JVM -Xmx (optional)</label>
+            <input id="deploy-xmx" class="input" type="text" placeholder="e.g. 1024m">
+          </div>
+          <div class="field">
+            <label for="deploy-if-running">If Job Active</label>
+            <select id="deploy-if-running" class="input">
+              <option value="queue">queue</option>
+              <option value="supersede">supersede</option>
+              <option value="reject">reject</option>
+            </select>
+          </div>
+          <div class="field field-full">
+            <label class="check-row">
+              <input id="deploy-force-clean" type="checkbox">
+              <span>Force clean build (run <code>mvn clean</code> / reinstall lockfile)</span>
+            </label>
+          </div>
+        </div>
+        <div id="deploy-status-box" class="summary-box" hidden></div>
+        <div class="dialog-toolbar" style="justify-content: flex-end;">
+          <button id="deploy-submit-btn" class="btn primary" type="button">Start Deployment</button>
+        </div>
+      </div>
+    </dialog>
+
+    <dialog id="tokens-dialog" class="modal-dialog" aria-labelledby="tokens-dialog-title">
+      <div class="dialog-head">
+        <div class="dialog-head-left">
+          <h3 id="tokens-dialog-title">Personal API Tokens</h3>
+        </div>
+        <button id="tokens-close-btn" class="btn sm" type="button">Close</button>
+      </div>
+      <div class="dialog-body">
+        <div class="dialog-toolbar">
+          <input id="tok-operator" class="input" type="text" placeholder="Operator (e.g. alice)">
+          <input id="tok-label" class="input" type="text" placeholder="Label (e.g. cursor-mac)">
+          <button id="tok-issue-btn" class="btn primary" type="button">Issue Token</button>
+        </div>
+        <div id="tok-issued-box" class="summary-box" hidden></div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Prefix</th>
+                <th>Operator</th>
+                <th>Label</th>
+                <th>Status</th>
+                <th>Created</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="tokens-tbody"></tbody>
+          </table>
+        </div>
       </div>
     </dialog>
   </div>

@@ -156,6 +156,43 @@ TOOLS: list[dict[str, Any]] = [
             "required": ["tag"],
         },
     },
+    {
+        "name": "lane_deploy",
+        "description": "Submit a Git -> Build -> Container/Static deployment job into a swimlane.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "service": {"type": "string"},
+                "branch": {"type": "string"},
+                "kind": {"type": "string", "enum": ["backend", "frontend"]},
+                "tag": {"type": "string"},
+                "jvm_xmx": {"type": "string"},
+                "if_running": {"type": "string", "enum": ["queue", "reject", "supersede"]},
+                "force_clean": {"type": "boolean"},
+            },
+            "required": ["service", "branch"],
+        },
+    },
+    {
+        "name": "lane_teardown",
+        "description": "Tear down a single service container or an entire swimlane.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "tag": {"type": "string"},
+                "service": {"type": "string"},
+            },
+            "required": ["tag"],
+        },
+    },
+    {
+        "name": "lane_nodes",
+        "description": "Probe cluster worker node free memory and running container counts (read-only).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"refresh": {"type": "boolean"}},
+        },
+    },
 ]
 
 
@@ -240,6 +277,27 @@ def dispatch_tool(name: str, args: dict[str, Any] | None) -> dict[str, Any]:
         if p.get("service"):
             body["service"] = str(p["service"])
         return api_call(base, tok, "POST", f"/api/v1/lanes/{urllib.parse.quote(tag)}/renew", body=body)
+    if name == "lane_deploy":
+        deploy_body: dict[str, Any] = {
+            "kind": str(p.get("kind") or "backend"),
+            "service": str(p["service"]),
+            "branch": str(p["branch"]),
+            "if_running": str(p.get("if_running") or "queue"),
+            "force_clean": bool(p.get("force_clean")),
+        }
+        if p.get("tag"):
+            deploy_body["tag"] = normalize_tag(str(p["tag"]))
+        if p.get("jvm_xmx"):
+            deploy_body["jvm_xmx"] = str(p["jvm_xmx"])
+        return api_call(base, tok, "POST", "/api/v1/deploy", body=deploy_body)
+    if name == "lane_teardown":
+        tag = normalize_tag(str(p["tag"]))
+        svc = str(p.get("service") or "").strip()
+        path = f"/api/v1/services/{urllib.parse.quote(svc)}/{urllib.parse.quote(tag)}" if svc else f"/api/v1/lanes/{urllib.parse.quote(tag)}"
+        return api_call(base, tok, "DELETE", path, timeout=60)
+    if name == "lane_nodes":
+        q = "?refresh=1" if p.get("refresh") else ""
+        return api_call(base, tok, "GET", f"/api/v1/nodes{q}")
 
     raise ValueError(f"Unknown tool: {name}")
 

@@ -48,6 +48,9 @@ class McpStdioServerTests(unittest.TestCase):
                     {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "lane_matrix", "arguments": {"tag": "feat-mcp"}}},
                     {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "lane_plan", "arguments": {"repo": str(REPO_ROOT)}}},
                     {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "lane_renew", "arguments": {"tag": "feat-mcp", "days": 3}}},
+                    {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "lane_nodes", "arguments": {}}},
+                    {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "lane_deploy", "arguments": {"service": "order-service", "branch": "feat/mcp-queued", "tag": "feat-mcp-q"}}},
+                    {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "lane_teardown", "arguments": {"tag": "feat-mcp"}}},
                 ]
                 stdin_payload = "\n".join(json.dumps(m) for m in messages) + "\n"
                 env = {
@@ -58,6 +61,9 @@ class McpStdioServerTests(unittest.TestCase):
                     "PYTHONPATH": str(REPO_ROOT),
                 }
                 with patch.dict(os.environ, {"LANEBOX_ADMIN_TOKEN": "mcp-test-admin"}, clear=False):
+                    # Replace worker_fn so test deploy stays queued without cloning remote example-org URL
+                    assert ctx.pipeline is not None
+                    ctx.pipeline._worker_fn = None
                     proc = subprocess.run(
                         [sys.executable, "-m", "mcp.server"],
                         input=stdin_payload,
@@ -72,10 +78,11 @@ class McpStdioServerTests(unittest.TestCase):
                 by_id = {r["id"]: r for r in responses}
                 self.assertEqual(by_id[1]["result"]["serverInfo"]["name"], "lanebox-mcp")
                 tool_names = [t["name"] for t in by_id[2]["result"]["tools"]]
-                self.assertIn("lane_smoke", tool_names)
-                self.assertIn("lane_xxl_trigger", tool_names)
+                self.assertEqual(len(tool_names), 15)
+                for expected in ("lane_smoke", "lane_xxl_trigger", "lane_deploy", "lane_teardown", "lane_nodes"):
+                    self.assertIn(expected, tool_names)
 
-                for req_id in (3, 4, 5, 6):
+                for req_id in (3, 4, 5, 6, 7, 8, 9):
                     self.assertFalse(by_id[req_id]["result"]["isError"], by_id[req_id])
 
                 mat = json.loads(by_id[4]["result"]["content"][0]["text"])

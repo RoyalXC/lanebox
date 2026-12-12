@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lanebox"
-version = "0.1.0.dev0"
+version = "0.2.0"
 description = "Lightweight side-car microservice test swimlanes and AI-native dev-test workbench"
 readme = "README.md"
 license = { text = "Apache-2.0" }
@@ -12,7 +12,7 @@ requires-python = ">=3.11"
 dependencies = []
 keywords = ["microservices", "swimlane", "testing", "devops", "mcp", "spring-cloud"]
 classifiers = [
-  "Development Status :: 2 - Pre-Alpha",
+  "Development Status :: 4 - Beta",
   "Intended Audience :: Developers",
   "License :: OSI Approved :: Apache Software License",
   "Operating System :: POSIX :: Linux",

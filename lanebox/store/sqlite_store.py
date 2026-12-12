@@ -220,6 +220,49 @@ class SQLiteStore:
             finally:
                 conn.close()
 
+    def get_personal_token(self, token_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    """
+                    SELECT token_id, operator, label, token_prefix, created_at, revoked_at, last_used_at
+                    FROM personal_tokens
+                    WHERE token_id = ?
+                    """,
+                    (token_id,),
+                ).fetchone()
+            finally:
+                conn.close()
+        return dict(row) if row else None
+
+    def list_personal_tokens(self, operator: str = "") -> list[dict[str, Any]]:
+        op = operator.strip()
+        with self._lock:
+            conn = self._connect()
+            try:
+                if op:
+                    rows = conn.execute(
+                        """
+                        SELECT token_id, operator, label, token_prefix, created_at, revoked_at, last_used_at
+                        FROM personal_tokens
+                        WHERE operator = ?
+                        ORDER BY created_at DESC
+                        """,
+                        (op,),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        """
+                        SELECT token_id, operator, label, token_prefix, created_at, revoked_at, last_used_at
+                        FROM personal_tokens
+                        ORDER BY created_at DESC
+                        """
+                    ).fetchall()
+            finally:
+                conn.close()
+        return [dict(r) for r in rows]
+
     def should_send_notification(self, dedup_key: str, cooldown_sec: int = 0) -> bool:
         key = dedup_key.strip()
         if not key:

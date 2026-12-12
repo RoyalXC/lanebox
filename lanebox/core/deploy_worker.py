@@ -1,0 +1,304 @@
+"""Concrete Git -> Build -> Container/Static deployment worker for `DeployPipeline`."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+import re
+import shutil
+import subprocess
+from typing import Any, Callable
+
+from ..config import LaneBoxConfig, default_xmx_for_service
+from ..plugins.builders.maven import MavenBuildRunner
+from ..plugins.builders.node_pnpm import PnpmBuildRunner
+from ..plugins.registries.nacos import NacosRegistryAdapter
+from ..store.instances_repo import InstancesRepo
+from ..store.sqlite_store import SQLiteStore, now_iso
+from .git_inspector import detect_sql_changes, normalize_tag
+from .runtime_driver import DockerRuntimeDriver
+from .scheduler import NodeScheduler
+
+BRANCH_SAFE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,119}$")
+PROTECTED_BRANCHES = frozenset({"main", "master"})
+
+
+def validate_branch_name(branch: str, *, allow_main: bool = False) -> tuple[bool, str]:
+    """Validate branch ref syntax and prevent accidental ordinary deploys from main/master."""
+    b = str(branch or "").strip()
+    if not b or not BRANCH_SAFE_RE.fullmatch(b) or ".." in b or "//" in b or b.endswith(("/", ".")):
+        return False, f"invalid git branch: {branch!r}"
+    if not allow_main and b.lower() in PROTECTED_BRANCHES:
+        return False, f"protected branch {b!r} cannot be deployed without allow_main=true"
+    return True, ""
+
+
+class DeployWorker:
+    """Executes end-to-end Git checkout, incremental Maven/pnpm build, scheduling, and startup."""
+
+    def __init__(
+        self,
+        cfg: LaneBoxConfig,
+        store: SQLiteStore,
+        instances: InstancesRepo,
+        runtime: DockerRuntimeDriver,
+        scheduler: NodeScheduler,
+        *,
+        workspace_root: Path,
+        control_port: int = 18099,
+        cmd_runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+        health_timeout: int = 30,
+    ) -> None:
+        self.cfg = cfg
+        self.store = store
+        self.instances = instances
+        self.runtime = runtime
+        self.scheduler = scheduler
+        self.workspace_root = workspace_root.expanduser().resolve()
+        self.control_port = int(control_port)
+        self._cmd_runner = cmd_runner
+        self.health_timeout = int(health_timeout)
+
+    def _run_git(self, args: list[str], *, cwd: Path | None = None, timeout: int = 120) -> subprocess.CompletedProcess[str]:
+        cmd = ["git"]
+        if cwd is not None:
+            cmd.extend(["-C", str(cwd)])
+        cmd.extend(args)
+        return self._cmd_runner(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+
+    def _sync_worktree(self, repo_url: str, service: str, branch: str, tag: str) -> tuple[bool, dict[str, Any]]:
+        url = str(repo_url or "").strip()
+        if not url or url.startswith("-"):
+            return False, {"error": f"invalid repo_url for {service}"}
+        wt_dir = (self.workspace_root / "worktrees" / service / tag).resolve()
+        wt_dir.parent.mkdir(parents=True, exist_ok=True)
+        changed_files: list[str] = []
+
+        if (wt_dir / ".git").exists():
+            self._run_git(["remote", "set-url", "origin", url], cwd=wt_dir, timeout=15)
+            fetch_proc = self._run_git(["fetch", "--prune", "origin", branch], cwd=wt_dir, timeout=120)
+            if fetch_proc.returncode != 0:
+                return False, {"error": f"git fetch failed: {(fetch_proc.stderr or fetch_proc.stdout).strip()[:300]}"}
+            diff_proc = self._run_git(["diff", "--name-only", "HEAD", "FETCH_HEAD"], cwd=wt_dir, timeout=20)
+            if diff_proc.returncode == 0:
+                changed_files = [ln.strip() for ln in diff_proc.stdout.splitlines() if ln.strip()]
+            reset_proc = self._run_git(["reset", "--hard", "FETCH_HEAD"], cwd=wt_dir, timeout=30)
+            if reset_proc.returncode != 0:
+                return False, {"error": f"git reset failed: {(reset_proc.stderr or reset_proc.stdout).strip()[:300]}"}
+        else:
+            if wt_dir.exists():
+                shutil.rmtree(wt_dir, ignore_errors=True)
+            clone_proc = self._run_git(["clone", "--branch", branch, "--single-branch", url, str(wt_dir)], timeout=180)
+            if clone_proc.returncode != 0:
+                return False, {"error": f"git clone failed: {(clone_proc.stderr or clone_proc.stdout).strip()[:300]}"}
+            changed_files = ["pom.xml"]
+
+        sha_proc = self._run_git(["rev-parse", "--short", "HEAD"], cwd=wt_dir, timeout=10)
+        commit_sha = sha_proc.stdout.strip() if sha_proc.returncode == 0 else "HEAD"
+        sql_changes = detect_sql_changes(
+            wt_dir,
+            target_commit="HEAD",
+            patterns=self.cfg.cluster.sql_change_patterns,
+        )
+        return True, {
+            "worktree_dir": wt_dir,
+            "commit_sha": commit_sha,
+            "changed_files": changed_files,
+            "sql_changes": sql_changes,
+        }
+
+    def _allocate_host_port(self, service: str, tag: str, node_id: str) -> int:
+        inst = self.instances.read()
+        backend = inst.get("backend") or {}
+        existing = backend.get(f"{service}:{tag}")
+        if isinstance(existing, dict) and existing.get("node_id") == node_id:
+            prev = int(existing.get("http_port") or 0)
+            if 1024 <= prev <= 65535:
+                return prev
+        used = {
+            int(m.get("http_port") or 0)
+            for m in backend.values()
+            if isinstance(m, dict) and (m.get("node_id") or "node-1") == node_id
+        }
+        for port in range(18100, 20000):
+            if port not in used:
+                return port
+        raise RuntimeError(f"no free host port on node {node_id} in 18100..19999")
+
+    def execute(self, job: dict[str, Any]) -> dict[str, Any]:
+        """Run one queued deploy job synchronously inside a worker thread."""
+        job_id = str(job["job_id"])
+        kind = str(job.get("kind") or "backend")
+        service = str(job.get("service") or "")
+        branch = str(job.get("branch") or "")
+        raw_tag = str(job.get("tag") or "")
+        operator = str(job.get("operator") or "unknown")
+        preferred_node = str(job.get("node_id") or "")
+        force_clean = bool(job.get("force_clean", False))
+        force_mem = bool(job.get("force_mem", False))
+        allow_main = bool(job.get("allow_main", False))
+
+        ok_branch, err_branch = validate_branch_name(branch, allow_main=allow_main)
+        if not ok_branch:
+            return {"ok": False, "stage": "git_sync", "failure_summary": err_branch}
+
+        try:
+            tag = normalize_tag(raw_tag or branch)
+        except ValueError as exc:
+            return {"ok": False, "stage": "git_sync", "failure_summary": str(exc)}
+        if tag == "baseline":
+            return {"ok": False, "stage": "git_sync", "failure_summary": "tag 'baseline' is protected"}
+
+        if kind == "backend":
+            svc_cfg = self.cfg.backend_services.get(service)
+            if svc_cfg is None:
+                return {"ok": False, "stage": "git_sync", "failure_summary": f"unknown backend service: {service}"}
+            repo_url = svc_cfg.repo_url
+        else:
+            fe_cfg = self.cfg.frontend_services.get(service)
+            if fe_cfg is None:
+                return {"ok": False, "stage": "git_sync", "failure_summary": f"unknown frontend service: {service}"}
+            repo_url = fe_cfg.repo_url
+
+        self.store.upsert_job(job_id, status="running", stage="git_sync")
+        ok_git, git_info = self._sync_worktree(repo_url, service, branch, tag)
+        if not ok_git:
+            return {"ok": False, "stage": "git_sync", "failure_summary": git_info["error"]}
+
+        wt_dir: Path = git_info["worktree_dir"]
+        commit_sha: str = git_info["commit_sha"]
+        changed_files: list[str] = git_info["changed_files"]
+        sql_changes: list[str] = git_info["sql_changes"]
+
+        self.store.upsert_job(job_id, status="running", stage="building", commit_sha=commit_sha)
+        expires_at = (datetime.now(timezone.utc) + timedelta(days=self.cfg.project.ttl_days)).isoformat(timespec="seconds")
+
+        if kind == "frontend":
+            inst = self.instances.read()
+            prev_fe = (inst.get("frontend") or {}).get(tag) or {}
+            prev_hash = str((prev_fe if isinstance(prev_fe, dict) else {}).get("lockfile_hash") or "")
+            pbr = PnpmBuildRunner(runner=self._cmd_runner)
+            bres = pbr.build(
+                service=service,
+                branch=branch,
+                workspace_dir=str(wt_dir),
+                force_clean=force_clean,
+                prev_hash=prev_hash,
+            )
+            if not bres.get("ok"):
+                return {
+                    "ok": False,
+                    "stage": "building",
+                    "failure_summary": str(bres.get("output_tail") or "frontend build failed")[-400:],
+                }
+            src_dist = Path(str(bres["artifact_path"]))
+            dest_dist = (self.workspace_root / "frontends" / tag).resolve()
+            if dest_dist.exists():
+                shutil.rmtree(dest_dist, ignore_errors=True)
+            dest_dist.parent.mkdir(parents=True, exist_ok=True)
+            if src_dist.is_dir():
+                shutil.copytree(src_dist, dest_dist)
+
+            def _save_fe(doc: dict[str, Any]) -> None:
+                doc.setdefault("frontend", {})[tag] = {
+                    "service": service,
+                    "tag": tag,
+                    "branch": branch,
+                    "commit": commit_sha,
+                    "operator": operator,
+                    "dist_path": str(dest_dist),
+                    "lockfile_hash": str(bres.get("lockfile_hash") or ""),
+                    "deployed_at": now_iso(),
+                    "expires_at": expires_at,
+                }
+
+            self.instances.update(_save_fe)
+            self.store.record_audit(operator, "deploy_ready", target=service, tag=tag, detail=f"frontend commit={commit_sha}")
+            return {"ok": True, "commit_sha": commit_sha, "artifact_path": str(dest_dist)}
+
+        # Backend Maven build + schedule + container start
+        svc_cfg = self.cfg.backend_services[service]
+        mvn = MavenBuildRunner(build_args=svc_cfg.build_args, runner=self._cmd_runner)
+        bres = mvn.build(
+            service=service,
+            branch=branch,
+            workspace_dir=str(wt_dir),
+            force_clean=force_clean,
+            changed_files=changed_files,
+        )
+        if not bres.get("ok") or not bres.get("artifact_path"):
+            detail = bres.get("stderr_tail") or bres.get("stdout_tail") or "maven build produced no target JAR"
+            return {"ok": False, "stage": "building", "failure_summary": str(detail)[-400:]}
+
+        jar_path = Path(str(bres["artifact_path"])).resolve()
+        self.store.upsert_job(job_id, status="running", stage="starting", commit_sha=commit_sha)
+
+        probes = self.scheduler.probe_all_nodes(self.runtime) if hasattr(self.scheduler, "probe_all_nodes") else {}
+        node, sched_err = self.scheduler.select_node(probes, preferred_node=preferred_node, force=force_mem)
+        if node is None:
+            return {"ok": False, "stage": "starting", "failure_summary": f"scheduling blocked: {sched_err}"}
+
+        host_port = self._allocate_host_port(service, tag, node.id)
+        xmx = str(job.get("jvm_xmx") or "").strip() or default_xmx_for_service(self.cfg, service)
+
+        env_vars: dict[str, str] = {}
+        cp_cfg = self.cfg.adapters.get("config_proxy") or {}
+        if cp_cfg.get("enabled"):
+            env_vars["SPRING_CLOUD_CONFIG_URI"] = f"http://127.0.0.1:{self.control_port}/internal/config-proxy/{service}/{tag}"
+        xxl_cfg = self.cfg.adapters.get("xxl_job") or {}
+        if xxl_cfg.get("enabled") or "xxl_job" in svc_cfg.plugins:
+            env_vars["XXL_JOB_ADMIN_ADDRESSES"] = f"http://127.0.0.1:{self.control_port}/internal/xxl-proxy/{service}/{tag}"
+
+        java_flags: list[str] = []
+        nacos_cfg = self.cfg.adapters.get("nacos") or {}
+        if nacos_cfg.get("enabled"):
+            nacos = NacosRegistryAdapter(
+                server_addr=str(nacos_cfg.get("server_addr") or ""),
+                namespace=str(nacos_cfg.get("namespace") or ""),
+                lane_header=self.cfg.routing.lane_header,
+            )
+            java_flags.extend(nacos.build_jvm_flags(service=service, tag=tag))
+
+        ok_start, start_info = self.runtime.deploy_backend_container(
+            service=service,
+            tag=tag,
+            node=node,
+            artifact_path=jar_path,
+            host_port=host_port,
+            jvm_xmx=xmx,
+            env_vars=env_vars,
+            java_opts_extra=java_flags,
+            health_path=svc_cfg.health_path,
+            health_timeout=self.health_timeout,
+        )
+        if not ok_start:
+            return {"ok": False, "stage": "starting", "failure_summary": str(start_info.get("error") or "container failed")}
+
+        def _save_be(doc: dict[str, Any]) -> None:
+            doc.setdefault("backend", {})[f"{service}:{tag}"] = {
+                "service": service,
+                "tag": tag,
+                "branch": branch,
+                "commit": commit_sha,
+                "operator": operator,
+                "jvm_xmx": xmx,
+                "node_id": node.id,
+                "http_port": host_port,
+                "container_name": str(start_info.get("container_name") or self.runtime.container_name(service, tag)),
+                "container_status": "Up (healthy)",
+                "artifact_path": str(jar_path),
+                "sql_changes": sql_changes,
+                "deployed_at": now_iso(),
+                "expires_at": expires_at,
+            }
+
+        self.instances.update(_save_be)
+        self.store.record_audit(
+            operator,
+            "deploy_ready",
+            target=service,
+            tag=tag,
+            node_id=node.id,
+            detail=f"port={host_port} xmx={xmx} commit={commit_sha}",
+        )
+        return {"ok": True, "commit_sha": commit_sha, "artifact_path": str(jar_path), "http_port": host_port}

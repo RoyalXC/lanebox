@@ -6,10 +6,14 @@ from collections import deque
 from http import HTTPStatus
 from pathlib import Path
 import re
+import shutil
 import subprocess
+import time
 from typing import Any, Callable
+import urllib.error
+import urllib.request
 
-from ..config import ClusterNodeConfig, LaneBoxConfig, SERVICE_NAME_RE
+from ..config import ClusterNodeConfig, JVM_MEM_RE, LaneBoxConfig, SERVICE_NAME_RE
 from ..store.instances_repo import InstancesRepo
 from ..store.sqlite_store import SQLiteStore
 from .smoke_probe import TAG_SAFE_RE
@@ -221,4 +225,251 @@ class DockerRuntimeDriver:
             "error_count": err_cnt,
             "warn_count": warn_cnt,
             "top_errors": top,
+        }
+
+    def inspect_container_state(self, service: str, tag: str, meta: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Inspect container running status, OOMKilled flag, and ExitCode via docker inspect."""
+        node = self._find_node(str((meta or {}).get("node_id") or "node-1"))
+        assert node is not None
+        cname = self.resolve_container_name(service, tag, meta)
+        try:
+            proc = self.run_on_node(
+                node,
+                ["docker", "inspect", "--format", "{{.State.Status}}|{{.State.OOMKilled}}|{{.State.ExitCode}}", cname],
+                timeout=8,
+            )
+        except FileNotFoundError:
+            return {"reachable": False, "status": "unknown", "oom_killed": False, "exit_code": 0}
+        if proc.returncode != 0:
+            err_txt = (proc.stderr or "").lower()
+            if "no such object" in err_txt or "no such container" in err_txt:
+                return {"reachable": True, "status": "missing", "oom_killed": False, "exit_code": 0}
+            return {"reachable": False, "status": "unknown", "oom_killed": False, "exit_code": 0}
+        raw = (proc.stdout or "").strip()
+        parts = raw.split("|")
+        if len(parts) != 3:
+            return {"reachable": False, "status": "unknown", "oom_killed": False, "exit_code": 0}
+        status, oom_raw, exit_raw = parts
+        try:
+            exit_code = int(exit_raw)
+        except ValueError:
+            exit_code = 0
+        return {
+            "reachable": True,
+            "status": status.strip().lower(),
+            "oom_killed": oom_raw.strip().lower() == "true",
+            "exit_code": exit_code,
+        }
+
+    def deploy_backend_container(
+        self,
+        *,
+        service: str,
+        tag: str,
+        node: ClusterNodeConfig,
+        artifact_path: Path | str,
+        host_port: int,
+        container_port: int = 8080,
+        jvm_xmx: str = "1024m",
+        env_vars: dict[str, str] | None = None,
+        java_opts_extra: list[str] | None = None,
+        image: str = "eclipse-temurin:17-jre-alpine",
+        health_path: str = "/actuator/health",
+        health_timeout: int = 30,
+    ) -> tuple[bool, dict[str, Any]]:
+        """Launch or replace a backend container on `node` and optionally poll its HTTP health check."""
+        err = self._validate_target(service, tag)
+        if err:
+            return False, {"error": err[1]["error"]}
+        xmx = str(jvm_xmx or "1024m").strip()
+        if not JVM_MEM_RE.fullmatch(xmx):
+            return False, {"error": f"invalid jvm_xmx: {xmx!r}"}
+        hport = int(host_port)
+        cport = int(container_port)
+        if not (1 <= hport <= 65535 and 1 <= cport <= 65535):
+            return False, {"error": "invalid port range"}
+        art = Path(artifact_path).expanduser().resolve()
+        if not art.exists():
+            return False, {"error": f"artifact not found: {art}"}
+
+        cname = self.container_name(service, tag)
+        self.run_on_node(node, ["docker", "rm", "-f", cname], timeout=15)
+
+        xms_num = max(128, int(int(xmx[:-1]) * (1024 if xmx.lower().endswith("g") else 1) // 2))
+        java_opts_parts = [f"-Xms{xms_num}m", f"-Xmx{xmx}", "-XX:+UseSerialGC", f"-Dserver.port={cport}"]
+        for flag in java_opts_extra or []:
+            s = str(flag or "").strip()
+            if s and "\n" not in s and "\r" not in s:
+                java_opts_parts.append(s)
+
+        merged_env: dict[str, str] = {
+            "LANEBOX_TAG": tag,
+            "SERVER_PORT": str(cport),
+            "JAVA_OPTS": " ".join(java_opts_parts),
+        }
+        for ek, ev in (env_vars or {}).items():
+            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(ek)):
+                merged_env[str(ek)] = str(ev)
+
+        cmd: list[str] = [
+            "docker",
+            "run",
+            "-d",
+            "--name",
+            cname,
+            "--restart",
+            "unless-stopped",
+            "-p",
+            f"127.0.0.1:{hport}:{cport}",
+            "-v",
+            f"{art}:/app/app.jar:ro",
+        ]
+        for ek, ev in sorted(merged_env.items()):
+            cmd.extend(["-e", f"{ek}={ev}"])
+        cmd.extend([image, "sh", "-c", "exec java $JAVA_OPTS -jar /app/app.jar"])
+
+        try:
+            proc = self.run_on_node(node, cmd, timeout=45)
+        except FileNotFoundError as exc:
+            return False, {"container_name": cname, "http_port": hport, "error": f"docker unavailable: {exc}"}
+        if proc.returncode != 0:
+            return False, {
+                "container_name": cname,
+                "http_port": hport,
+                "error": (proc.stderr or proc.stdout or "docker run failed").strip()[:400],
+            }
+
+        if health_timeout > 0:
+            probe_host = "127.0.0.1" if node.ip in ("", "127.0.0.1", "localhost") else node.ip
+            hpath = health_path if str(health_path).startswith("/") else f"/{health_path}"
+            probe_url = f"http://{probe_host}:{hport}{hpath}"
+            deadline = time.monotonic() + float(health_timeout)
+            healthy = False
+            last_err = ""
+            while time.monotonic() < deadline:
+                try:
+                    with urllib.request.urlopen(probe_url, timeout=2.0) as resp:
+                        if 200 <= int(getattr(resp, "status", 200)) < 400:
+                            healthy = True
+                            break
+                except Exception as exc:
+                    last_err = str(exc)[:200]
+                time.sleep(0.5)
+            if not healthy:
+                return False, {
+                    "container_name": cname,
+                    "http_port": hport,
+                    "error": f"health check timed out on {probe_url}: {last_err}",
+                }
+
+        return True, {"container_name": cname, "http_port": hport, "node_id": node.id}
+
+    def teardown_service(
+        self,
+        service: str,
+        tag: str,
+        *,
+        operator: str = "unknown",
+        work_dir: Path | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        """Stop/remove a backend container, clear metadata + XXL cache, and optionally prune worktree."""
+        err = self._validate_target(service, tag)
+        if err:
+            return err
+        inst = self.instances.read()
+        meta = (inst.get("backend") or {}).get(f"{service}:{tag}")
+        if not isinstance(meta, dict):
+            return int(HTTPStatus.NOT_FOUND), {"error": f"instance not found: {service}:{tag}"}
+
+        node = self._find_node(str(meta.get("node_id") or "node-1"))
+        assert node is not None
+        cname = self.resolve_container_name(service, tag, meta)
+        try:
+            self.run_on_node(node, ["docker", "rm", "-f", cname], timeout=20)
+        except FileNotFoundError:
+            pass
+
+        def _remove(doc: dict[str, Any]) -> None:
+            (doc.get("backend") or {}).pop(f"{service}:{tag}", None)
+
+        self.instances.update(_remove)
+        self.store.delete_xxl_executor(service, tag)
+
+        if work_dir is not None:
+            wroot = work_dir.resolve()
+            wt = (wroot / "worktrees" / service / tag).resolve()
+            try:
+                wt.relative_to(wroot)
+                if wt.is_dir():
+                    shutil.rmtree(wt, ignore_errors=True)
+            except ValueError:
+                pass
+
+        self.store.record_audit(
+            operator,
+            "service_teardown",
+            target=service,
+            tag=tag,
+            node_id=node.id,
+            detail=f"container={cname}",
+        )
+        return int(HTTPStatus.OK), {"ok": True, "service": service, "tag": tag, "container": cname}
+
+    def teardown_lane(
+        self,
+        tag: str,
+        *,
+        operator: str = "unknown",
+        work_dir: Path | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        """Teardown all backend containers and frontend registration belonging to `tag`."""
+        clean_tag = str(tag or "").strip()
+        if not TAG_SAFE_RE.fullmatch(clean_tag) or clean_tag == "baseline":
+            return int(HTTPStatus.BAD_REQUEST), {"error": f"invalid or protected tag: {tag}"}
+
+        inst = self.instances.read()
+        svcs = sorted(
+            {
+                str(m.get("service"))
+                for m in (inst.get("backend") or {}).values()
+                if isinstance(m, dict) and m.get("tag") == clean_tag and m.get("service")
+            }
+        )
+        has_frontend = isinstance((inst.get("frontend") or {}).get(clean_tag), dict)
+        if not svcs and not has_frontend:
+            return int(HTTPStatus.NOT_FOUND), {"error": f"lane not found: {clean_tag}"}
+
+        removed_services: list[str] = []
+        for svc in svcs:
+            sc, _ = self.teardown_service(svc, clean_tag, operator=operator, work_dir=work_dir)
+            if sc < 400:
+                removed_services.append(svc)
+
+        if has_frontend:
+            def _rm_fe(doc: dict[str, Any]) -> None:
+                (doc.get("frontend") or {}).pop(clean_tag, None)
+
+            self.instances.update(_rm_fe)
+            if work_dir is not None:
+                wroot = work_dir.resolve()
+                fe_dir = (wroot / "frontends" / clean_tag).resolve()
+                try:
+                    fe_dir.relative_to(wroot)
+                    if fe_dir.is_dir():
+                        shutil.rmtree(fe_dir, ignore_errors=True)
+                except ValueError:
+                    pass
+
+        self.store.record_audit(
+            operator,
+            "lane_teardown",
+            target=clean_tag,
+            tag=clean_tag,
+            detail=f"services={','.join(removed_services) or '-'} frontend={has_frontend}",
+        )
+        return int(HTTPStatus.OK), {
+            "ok": True,
+            "tag": clean_tag,
+            "removed_services": removed_services,
+            "removed_frontend": has_frontend,
         }

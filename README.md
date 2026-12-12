@@ -13,7 +13,7 @@ LaneBox lets engineering teams spin up isolated feature lanes beside a shared `t
 
 ## Workbench Preview
 
-**Raycast-inspired Dark/Light Control Plane** (`sleep`/`wake`, container logs + error summary, ingress smoke probe, and direct `@XxlJob` trigger):
+**Raycast-inspired Dark/Light Control Plane** (`+ Deploy`, `Tokens`, `sleep`/`wake`/`teardown`, container logs + error summary, ingress smoke probe, live node memory, and direct `@XxlJob` trigger):
 
 ![LaneBox Control Plane Dashboard (Raycast Dark)](./docs/assets/dashboard-dark.png)
 
@@ -66,13 +66,13 @@ docker compose up --build -d
 
 ```bash
 docker build -t lanebox:local .
-# Or pull published release image: docker pull ghcr.io/royalxc/lanebox:v0.1.0
+# Or pull published release image: docker pull ghcr.io/royalxc/lanebox:v0.2.0
 
 docker run -d --name lanebox-control \
   -p 18099:18099 \
   -e LANEBOX_ADMIN_TOKEN="dev-admin-token" \
   -v lanebox-data:/var/lib/lanebox \
-  ghcr.io/royalxc/lanebox:v0.1.0
+  ghcr.io/royalxc/lanebox:v0.2.0
 ```
 
 ### Option C: Zero-Dependency Local Python & `lanectl` CLI
@@ -83,22 +83,25 @@ LaneBox's control plane and CLI require **Python 3.11+ with zero third-party run
 # 1. Validate declarative configuration
 python3 -m lanebox validate --config lanebox.example.yaml
 
-# 2. Start the control plane locally
+# 2. Start the control plane locally (with background health/TTL monitor)
 export LANEBOX_ADMIN_TOKEN="dev-admin-token"
 python3 -m lanebox serve --config lanebox.example.yaml --host 127.0.0.1 --port 18099 --data-dir ./data
 
-# 3. Inspect lanes, run SSRF-safe smoke tests, logs, sleep/wake, or @XxlJob jobs via CLI
+# 3. Inspect nodes, deploy a branch, run SSRF-safe smoke tests, trigger @XxlJob, or tear down via CLI
 export LANEBOX_URL="http://127.0.0.1:18099"
 export LANEBOX_TOKEN="dev-admin-token"
-python3 cli/lanectl.py status --json
+python3 cli/lanectl.py nodes --json
 python3 cli/lanectl.py plan --repo . --json
-python3 cli/lanectl.py smoke --tag feat-order --path /api/orders/1001 --json
-python3 cli/lanectl.py xxl-trigger --service order-service --tag feat-order --handler orderSyncDemoJob --wait --json
+python3 cli/lanectl.py deploy --service order-service --branch feat/order-discount --wait --json
+python3 cli/lanectl.py smoke --tag feat-order-discount --path /api/orders/1001 --json
+python3 cli/lanectl.py xxl-trigger --service order-service --tag feat-order-discount --handler orderSyncDemoJob --wait --json
+python3 cli/lanectl.py tokens --action issue --operator alice --label ci
+python3 cli/lanectl.py teardown --tag feat-order-discount
 ```
 
 ### Option D: Zero-Dependency Stdio MCP Server (Claude Code / Cursor / Codex / Antigravity)
 
-Configure your coding agent directly with Python stdlib (`mcp/server.py`, 12 tools) and [skills/lanebox-dev-loop/SKILL.md](./skills/lanebox-dev-loop/SKILL.md):
+Configure your coding agent directly with Python stdlib (`mcp/server.py`, **15 tools** including `lane_deploy`, `lane_teardown`, `lane_nodes`, `lane_smoke`, `lane_logs_summary`, `lane_xxl_trigger`, `lane_sleep`, `lane_wake`, `lane_renew`) and [skills/lanebox-dev-loop/SKILL.md](./skills/lanebox-dev-loop/SKILL.md):
 
 ```json
 {
@@ -115,23 +118,21 @@ Configure your coding agent directly with Python stdlib (`mcp/server.py`, 12 too
 }
 ```
 
-### Option E: Generate Edge Nginx & Local Wildcard TLS Configs
+### Option E: Edge Proxy, Config Proxy & Background Supervisor
 
-```bash
-# Generate local dev Root CA + wildcard cert for *.lane.example.test
-./runtime/nginx/tls-ca.sh --domain lane.example.test --out-dir ./tls
-
-# Render Nginx reverse-proxy & overlay injection config from lanebox.yaml
-python3 runtime/nginx/render_nginx.py --config lanebox.example.yaml --tls --out ./nginx.conf
-```
+- Generate local dev Root CA + wildcard certs and render Edge Nginx with `X-Lane-Tag` + overlay injection:
+  ```bash
+  ./runtime/nginx/tls-ca.sh --domain lane.example.test --out-dir ./tls
+  python3 runtime/nginx/render_nginx.py --config lanebox.example.yaml --tls --out ./nginx.conf
+  ```
+- Built-in loopback `/internal/config-proxy/<service>/<tag>/<path>` rewrites Spring Cloud Config `propertySources` (`xxl.job.admin.addresses` + Nacos metadata) and caches executor `accessToken` secrets strictly server-side (plus `/proc/<pid>/fd` dynamic port discovery fallback).
+- Built-in `LaneMonitor` background daemon syncs container status (exit/OOM alerts), warns on expiring TTLs, reaps expired lanes, and emits cooldown-deduplicated low-memory alerts.
 
 ## Roadmap
 
-- **M0–M1 (`v0.1.0` Done)**: Clean-room repository, CI secret/hygiene guard, `lanebox.yaml` schema, zero-dep HTTP/SQLite control plane, 6 plug-in contracts, local RBAC tokens, TTL renewal, SSRF-safe `smoke` probe, Git SQL/migration inspection, webhook notifier, Raycast dark/light dashboard, `lanectl` CLI.
-- **M2 (`v0.1.0` Done)**: Pluggable Maven/pnpm builders, Docker/SSH node runtime driver & scheduler (`sleep`/`wake`, log filtering & error summary), async deploy pipeline, Spring Config Proxy & Nacos adapters, XXL-JOB bytecode scanner + loopback callback proxy + live 3-tab overlay workbench, and optional RocketMQ workbench descriptor.
-- **M3 (`v0.1.0` Done)**: `adapters/spring-lane-starter/`, `examples/spring-cloud-demo/` 3-minute Spring Boot 3 sandbox, zero-dep JSON-RPC Stdio `LaneBox MCP Server`, and `skills/lanebox-dev-loop/`.
-- **M4 (`v0.1.0` Done)**: Turnkey demo seed & live browser QA, root `Dockerfile`, Edge Nginx & TLS CA generators, interactive dashboard modals, screenshots, and automated GHCR + GitHub Release packaging.
-- **v0.2+ (Next)**: Pluggable Go/Python builders, Kafka message replay workbench, and K8s Deployment runtime driver.
+- **M0–M4 (`v0.1.0` Done)**: Clean-room foundation, declarative config, Raycast dashboard, 3-tab Shadow DOM overlay, Spring Boot 3 starter & 3-minute demo, Edge Nginx/TLS generators, container image, and automated GHCR releases.
+- **M5 (`v0.2.0` Done)**: Full end-to-end `DeployWorker` (Git worktree sync -> Maven/pnpm incremental build -> memory-aware scheduler -> `docker run` + health wait), lane/service teardown, live local/SSH host RAM probing, `LaneMonitor` background health & TTL reaper daemon, `/internal/config-proxy/` + XXL `accessToken` caching + PID port discovery, Dashboard `+ Deploy` / `Teardown` / `Tokens` UI, and 15-tool MCP + `lanectl` parity.
+- **v0.3+ (Next)**: Pluggable Go/Python builders, Kafka message replay workbench, and Kubernetes Deployment runtime driver.
 
 ## License
 
