@@ -1,0 +1,9 @@
+server:
+  port: 8081
+
+lanebox:
+  header-name: X-Lane-Tag
+  current-lane: ${LANEBOX_TAG:baseline}
+  routes:
+    demo-user-service:
+      baseline: ${USER_BASELINE_URL:http://demo-user-service:8082}

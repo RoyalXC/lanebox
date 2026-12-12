@@ -26,9 +26,10 @@ classifiers = [
 [project.scripts]
 lanebox = "lanebox.app:main"
 lanectl = "cli.lanectl:main"
+lanebox-mcp = "mcp.server:main"
 
 [tool.setuptools.packages.find]
-include = ["lanebox*", "cli*"]
+include = ["lanebox*", "cli*", "mcp*"]
 
 [tool.setuptools.package-data]
 lanebox = ["web/*.html", "web/styles/*.css", "web/js/*.js", "web/overlay/*.js"]

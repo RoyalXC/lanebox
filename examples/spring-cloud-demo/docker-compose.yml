@@ -1,0 +1,68 @@
+services:
+  lanebox-control:
+    image: python:3.12-slim
+    working_dir: /workspace
+    volumes:
+      - ../..:/workspace
+      - demo-state:/data
+    environment:
+      LANEBOX_ADMIN_TOKEN: demo-admin-token
+      PYTHONPATH: /workspace
+    command: >
+      python3 -m lanebox serve
+      --config examples/spring-cloud-demo/lanebox.demo.yaml
+      --host 0.0.0.0 --port 18099 --data-dir /data
+    ports:
+      - "18099:18099"
+
+  demo-user-service:
+    build:
+      context: ../..
+      dockerfile: examples/spring-cloud-demo/Dockerfile.java
+      args:
+        MODULE: demo-user-service
+    environment:
+      LANEBOX_TAG: baseline
+
+  demo-order-service:
+    build:
+      context: ../..
+      dockerfile: examples/spring-cloud-demo/Dockerfile.java
+      args:
+        MODULE: demo-order-service
+    environment:
+      LANEBOX_TAG: baseline
+
+  demo-order-service-feat-order:
+    build:
+      context: ../..
+      dockerfile: examples/spring-cloud-demo/Dockerfile.java
+      args:
+        MODULE: demo-order-service
+    environment:
+      LANEBOX_TAG: feat-order
+
+  demo-gateway:
+    build:
+      context: ../..
+      dockerfile: examples/spring-cloud-demo/Dockerfile.java
+      args:
+        MODULE: demo-gateway
+    depends_on:
+      - demo-user-service
+      - demo-order-service
+      - demo-order-service-feat-order
+
+  edge-nginx:
+    image: nginx:alpine
+    volumes:
+      - ./nginx.demo.conf:/etc/nginx/nginx.conf:ro
+      - ./demo-web:/usr/share/nginx/demo-web:ro
+    depends_on:
+      - lanebox-control
+      - demo-gateway
+    ports:
+      - "8088:8088"
+
+volumes:
+  demo-state:

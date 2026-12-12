@@ -32,12 +32,28 @@ python3 cli/lanectl.py plan --repo .
 
 打开浏览器访问 `http://127.0.0.1:18099` 即可查看 LaneBox 控制台。
 
+## 3 分钟 Spring Boot 演示与 MCP 接入
+
+- **Spring Boot 3 轻量 Demo**：执行 `cd examples/spring-cloud-demo && docker compose up --build -d`（详见 [Demo 说明](./examples/spring-cloud-demo/README.md)），即可验证 `demo-order-service` 命中 `feat-order` 泳道、`demo-user-service` 通过 [spring-lane-starter](./adapters/spring-lane-starter/README.md) 自动回落基线，以及 `@XxlJob` 定时任务直连触发。
+- **零依赖 MCP Server（Stdio）**：
+  ```json
+  {
+    "mcpServers": {
+      "lanebox": {
+        "command": "python3",
+        "args": ["-m", "mcp.server"],
+        "env": { "LANEBOX_URL": "http://127.0.0.1:18099", "LANEBOX_TOKEN": "<token>" }
+      }
+    }
+  }
+  ```
+
 ## 版本路线
 
-- **M0–M1（当前已完成骨架与核心内核）**：Clean-Room 独立立项、CI 脱敏守卫、`lanebox.yaml` 解析校验、SQLite 状态/审计/令牌/告警去重、6 大插件契约、Webhook 通知、入口防 SSRF 拨测、看板与 Shadow DOM 悬浮球原型。
-- **M2**：Maven/pnpm 构建流水线、多节点 `sleep`/`wake` 容器驱动、Nacos / ConfigProxy 适配器、XXL-JOB / RocketMQ 工作台插件。
-- **M3**：`examples/spring-cloud-demo/`（真实轻量 Spring Boot 3 微服务栈 + `spring-lane-starter` + `@XxlJob` 演示）与 `LaneBox MCP Server`。
-- **M4 (`v0.1.0`)**：首版公开发布；**v0.2+** 按社区反馈扩展 Go/Python 构建器、Kafka 回放、K8s Deployment 驱动等。
+- **M0–M1（已完成）**：Clean-Room 独立立项、CI 脱敏守卫、`lanebox.yaml` 解析校验、SQLite 状态/审计/令牌/告警去重、6 大插件契约、Webhook 通知、防 SSRF 拨测与 Raycast 双主题看板。
+- **M2（已完成）**：Maven/pnpm 构建流水线、Docker/SSH 节点调度与容器 `sleep`/`wake`、异步部署队列、Spring ConfigProxy/Nacos 适配器、XXL-JOB JVM 字节码扫描与回环代理、3 面板悬浮球工作台及可选 RocketMQ 插件。
+- **M3（已完成）**：`adapters/spring-lane-starter/`、`examples/spring-cloud-demo/` 一键体验沙箱、零依赖 JSON-RPC `mcp/server.py` 与通用 `skills/lanebox-dev-loop/`。
+- **M4 (`v0.1.0` 下一步)**：录制 60s 演示视频/GIF 并发布首个公开版本；**v0.2+** 按社区反馈扩展 Go/Python 构建器、Kafka 回放、K8s Deployment 驱动等。
 
 ## 开源协议
 

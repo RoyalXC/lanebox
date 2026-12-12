@@ -1,0 +1,60 @@
+project:
+  name: spring-cloud-demo
+  base_domain: localhost
+  upstream_gateway: http://edge-nginx:8088
+  smoke_ingress_base: http://edge-nginx:8088
+  default_entry_path: /
+  ttl_days: 3
+
+routing:
+  lane_header: X-Lane-Tag
+  tag_sources: [subdomain, header, cookie]
+
+security:
+  auth_mode: local_token
+  admin_token_env: LANEBOX_ADMIN_TOKEN
+  enable_local_ca: false
+
+cluster:
+  min_free_mem_mb: 512
+  sql_change_patterns:
+    - "\\.sql$"
+    - "/db/migration/"
+  nodes:
+    - id: node-1
+      mode: local
+      ip: 127.0.0.1
+      max_containers: 8
+
+services:
+  backend:
+    demo-gateway:
+      repo_url: https://github.com/RoyalXC/lanebox.git
+      builder: maven_jar
+      build_args: "-pl demo-gateway -am"
+      health_path: /actuator/health
+      default_xmx: 256m
+    demo-order-service:
+      repo_url: https://github.com/RoyalXC/lanebox.git
+      builder: maven_jar
+      build_args: "-pl demo-order-service -am"
+      health_path: /actuator/health
+      default_xmx: 256m
+      plugins: [xxl_job]
+    demo-user-service:
+      repo_url: https://github.com/RoyalXC/lanebox.git
+      builder: maven_jar
+      build_args: "-pl demo-user-service -am"
+      health_path: /actuator/health
+      default_xmx: 256m
+  frontend:
+    demo-web:
+      repo_url: https://github.com/RoyalXC/lanebox.git
+      builder: pnpm_dist
+      inject_overlay: true
+
+adapters:
+  xxl_job:
+    enabled: true
+  rocketmq:
+    enabled: false

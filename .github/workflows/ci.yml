@@ -31,8 +31,10 @@ jobs:
       - name: Run hygiene guard
         run: python3 scripts/hygiene_guard.py
 
-      - name: Validate example configuration
-        run: python3 -m lanebox validate --config lanebox.example.yaml
+      - name: Validate configurations
+        run: |
+          python3 -m lanebox validate --config lanebox.example.yaml
+          python3 -m lanebox validate --config examples/spring-cloud-demo/lanebox.demo.yaml
 
       - name: Run unit and integration tests
         run: python3 -m unittest discover -s tests -v
@@ -41,3 +43,21 @@ jobs:
         run: |
           bash -n runtime/lanectl-node.sh
           node --check lanebox/web/js/theme.js lanebox/web/js/app.js lanebox/web/overlay/lane-overlay.js
+
+  spring-demo-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: maven
+
+      - name: Compile Spring starter & Spring demo services
+        run: |
+          mvn -B -q -f adapters/spring-lane-starter/pom.xml install -DskipTests
+          mvn -B -q -f examples/spring-cloud-demo/pom.xml package -DskipTests

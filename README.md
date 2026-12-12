@@ -49,14 +49,30 @@ python3 cli/lanectl.py plan --repo .
 
 Open `http://127.0.0.1:18099` for the Raycast-inspired dark/light dashboard (`lanebox_color_scheme_v1`).
 
+## 3-Minute Spring Boot Demo & MCP Server
+
+- **Spring Boot 3 Demo**: Run `cd examples/spring-cloud-demo && docker compose up --build -d` (see [Demo Guide](./examples/spring-cloud-demo/README.md)) to observe `demo-order-service` hitting lane `feat-order`, `demo-user-service` falling back to baseline via [spring-lane-starter](./adapters/spring-lane-starter/README.md), and direct `@XxlJob` triggering.
+- **Zero-Dependency MCP Server**: Add to Claude Code / Cursor / Codex / Antigravity:
+  ```json
+  {
+    "mcpServers": {
+      "lanebox": {
+        "command": "python3",
+        "args": ["-m", "mcp.server"],
+        "env": { "LANEBOX_URL": "http://127.0.0.1:18099", "LANEBOX_TOKEN": "<token>" }
+      }
+    }
+  }
+  ```
+
 ## Status & Roadmap
 
-LaneBox is being built in clean-room milestones targeting **Docker hosts + Java (Maven / Spring Cloud / Nacos / XXL-JOB) + Node frontends** first:
+LaneBox targets **Docker hosts + Java (Maven / Spring Cloud / Nacos / XXL-JOB) + Node frontends** as first-class citizens:
 
-- **M0–M1 (Current)**: Clean-room repository, `lanebox.yaml` schema, zero-dep HTTP/SQLite control plane, plug-in contracts, RBAC local tokens, TTL renewal, SSRF-safe `smoke` probe, Git SQL/migration inspection, webhook notifier, Raycast dark/light dashboard, `lanectl` CLI, and Shadow DOM overlay shell.
-- **M2**: Pluggable builders (`maven_mvnd`, `pnpm_dist`), node container scheduler (`sleep`/`wake` integration), Nacos/Config-Proxy adapters, and XXL-JOB / RocketMQ workbench plugins.
-- **M3**: 3-minute `examples/spring-cloud-demo/` Docker Compose sandbox (`demo-gateway`, `demo-order-service`, `demo-user-service`, `spring-lane-starter`, `@XxlJob` sample) + `LaneBox MCP Server` & generic Agent `SKILL.md`.
-- **M4 (`v0.1.0` Release)**: Container images, pre-packaged CLI, bilingual guides, followed by `v0.2+` plugins (Go/Python builders, Kafka replay, K8s runtime driver).
+- **M0–M1 (Done)**: Clean-room repository, `lanebox.yaml` schema, zero-dep HTTP/SQLite control plane, 6 plug-in contracts, local RBAC tokens, TTL renewal, SSRF-safe `smoke` probe, Git SQL/migration inspection, webhook notifier, Raycast dark/light dashboard, `lanectl` CLI.
+- **M2 (Done)**: Pluggable Maven/pnpm builders, Docker/SSH node runtime driver & scheduler (`sleep`/`wake`, log filtering & summary), async deploy pipeline, Spring Config Proxy & Nacos adapters, XXL-JOB bytecode scanner + loopback callback proxy + live overlay workbench, and optional RocketMQ workbench descriptor.
+- **M3 (Done)**: `adapters/spring-lane-starter/`, `examples/spring-cloud-demo/` Docker Compose sandbox, zero-dep JSON-RPC Stdio `LaneBox MCP Server`, and `skills/lanebox-dev-loop/`.
+- **M4 (`v0.1.0` Next)**: Demo recording/GIF, container image publishing, and `v0.2+` plugins (Go/Python builders, Kafka replay, K8s runtime driver).
 
 ## License
 

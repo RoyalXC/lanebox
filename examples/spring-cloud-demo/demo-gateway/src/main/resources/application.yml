@@ -1,0 +1,13 @@
+server:
+  port: 8080
+
+lanebox:
+  header-name: X-Lane-Tag
+  current-lane: gateway
+  routes:
+    demo-order-service:
+      baseline: ${ORDER_BASELINE_URL:http://demo-order-service:8081}
+      lanes:
+        feat-order: ${ORDER_FEAT_URL:http://demo-order-service-feat-order:8081}
+    demo-user-service:
+      baseline: ${USER_BASELINE_URL:http://demo-user-service:8082}

@@ -1,0 +1,6 @@
+server:
+  port: 8082
+
+lanebox:
+  header-name: X-Lane-Tag
+  current-lane: ${LANEBOX_TAG:baseline}
