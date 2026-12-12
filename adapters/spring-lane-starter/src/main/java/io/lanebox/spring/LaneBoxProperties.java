@@ -5,12 +5,15 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
 import java.util.HashMap;
 import java.util.Map;
 
-/** Configuration properties binding downstream swimlane vs baseline routing tables. */
+/** Configuration properties binding downstream swimlane vs baseline routing and optional control-plane sync. */
 @ConfigurationProperties(prefix = "lanebox")
 public class LaneBoxProperties {
 
     private String headerName = "X-Lane-Tag";
     private String currentLane = "baseline";
+    private String controlPlaneUrl = "";
+    private String controlPlaneToken = "";
+    private long syncIntervalMs = 5000L;
     private Map<String, ServiceRoute> routes = new HashMap<>();
 
     public String getHeaderName() {
@@ -31,6 +34,30 @@ public class LaneBoxProperties {
         if (currentLane != null && !currentLane.isBlank()) {
             this.currentLane = currentLane.trim();
         }
+    }
+
+    public String getControlPlaneUrl() {
+        return controlPlaneUrl;
+    }
+
+    public void setControlPlaneUrl(String controlPlaneUrl) {
+        this.controlPlaneUrl = controlPlaneUrl == null ? "" : controlPlaneUrl.trim().replaceAll("/+$", "");
+    }
+
+    public String getControlPlaneToken() {
+        return controlPlaneToken;
+    }
+
+    public void setControlPlaneToken(String controlPlaneToken) {
+        this.controlPlaneToken = controlPlaneToken == null ? "" : controlPlaneToken.trim();
+    }
+
+    public long getSyncIntervalMs() {
+        return syncIntervalMs;
+    }
+
+    public void setSyncIntervalMs(long syncIntervalMs) {
+        this.syncIntervalMs = Math.max(0L, syncIntervalMs);
     }
 
     public Map<String, ServiceRoute> getRoutes() {

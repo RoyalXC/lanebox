@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import ipaddress
 from pathlib import Path
 import re
 from typing import Any
@@ -36,6 +37,7 @@ class SecurityConfig:
     auth_mode: str = "local_token"
     admin_token_env: str = "LANEBOX_ADMIN_TOKEN"
     enable_local_ca: bool = True
+    trusted_internal_cidrs: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -51,6 +53,7 @@ class ClusterConfig:
     min_free_mem_mb: int = 1536
     sql_change_patterns: tuple[str, ...] = ("\\.sql$", "/db/migration/", "liquibase", "flyway")
     nodes: tuple[ClusterNodeConfig, ...] = ()
+    auto_teardown_merged: bool = False
 
 
 @dataclass(frozen=True)
@@ -62,6 +65,10 @@ class BackendServiceConfig:
     health_path: str = "/actuator/health"
     default_xmx: str = "1024m"
     plugins: tuple[str, ...] = ()
+    container_port: int = 8080
+    docker_image: str = "eclipse-temurin:17-jre-alpine"
+    network_mode: str = "bridge"
+    env: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -157,10 +164,17 @@ def validate_config_dict(raw: dict[str, Any]) -> LaneBoxConfig:
     auth_mode = str(sec_raw.get("auth_mode") or "local_token").strip()
     if auth_mode not in {"local_token", "header_proxy", "oidc"}:
         raise ValueError(f"unsupported security.auth_mode: {auth_mode!r}")
+    cidrs_raw = _as_str_list(sec_raw.get("trusted_internal_cidrs"), ())
+    for cidr in cidrs_raw:
+        try:
+            ipaddress.ip_network(cidr, strict=False)
+        except ValueError as exc:
+            raise ValueError(f"invalid security.trusted_internal_cidrs entry {cidr!r}: {exc}") from exc
     security = SecurityConfig(
         auth_mode=auth_mode,
         admin_token_env=str(sec_raw.get("admin_token_env") or "LANEBOX_ADMIN_TOKEN").strip(),
         enable_local_ca=bool(sec_raw.get("enable_local_ca", True)),
+        trusted_internal_cidrs=cidrs_raw,
     )
 
     cl_raw = _as_dict(raw.get("cluster"), "cluster")
@@ -188,7 +202,12 @@ def validate_config_dict(raw: dict[str, Any]) -> LaneBoxConfig:
                 max_containers=max(1, int(nd.get("max_containers") or 8)),
             )
         )
-    cluster = ClusterConfig(min_free_mem_mb=min_mem, sql_change_patterns=patterns, nodes=tuple(nodes_out))
+    cluster = ClusterConfig(
+        min_free_mem_mb=min_mem,
+        sql_change_patterns=patterns,
+        nodes=tuple(nodes_out),
+        auto_teardown_merged=bool(cl_raw.get("auto_teardown_merged", False)),
+    )
 
     svcs_raw = _as_dict(raw.get("services"), "services")
     be_map: dict[str, BackendServiceConfig] = {}
@@ -202,6 +221,22 @@ def validate_config_dict(raw: dict[str, Any]) -> LaneBoxConfig:
         hp = str(sd.get("health_path") or "/actuator/health").strip()
         if not hp.startswith("/"):
             raise ValueError(f"health_path for {svc_name} must start with '/'")
+        cport = int(sd.get("container_port") or 8080)
+        if not (1 <= cport <= 65535):
+            raise ValueError(f"invalid container_port for {svc_name}: {cport}")
+        dimg = str(sd.get("docker_image") or "eclipse-temurin:17-jre-alpine").strip()
+        if not dimg or any(ch.isspace() for ch in dimg):
+            raise ValueError(f"invalid docker_image for {svc_name}: {dimg!r}")
+        nmode = str(sd.get("network_mode") or "bridge").strip().lower()
+        if nmode not in {"bridge", "host"}:
+            raise ValueError(f"network_mode for {svc_name} must be 'bridge' or 'host'")
+        env_raw = _as_dict(sd.get("env"), f"services.backend.{svc_name}.env")
+        env_pairs: list[tuple[str, str]] = []
+        for ek, ev in sorted(env_raw.items()):
+            ks = str(ek).strip()
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", ks):
+                raise ValueError(f"invalid env key {ks!r} for {svc_name}")
+            env_pairs.append((ks, str(ev if ev is not None else "")))
         be_map[svc_name] = BackendServiceConfig(
             name=svc_name,
             repo_url=str(sd.get("repo_url") or "").strip(),
@@ -210,6 +245,10 @@ def validate_config_dict(raw: dict[str, Any]) -> LaneBoxConfig:
             health_path=hp,
             default_xmx=xmx,
             plugins=_as_str_list(sd.get("plugins"), ()),
+            container_port=cport,
+            docker_image=dimg,
+            network_mode=nmode,
+            env=tuple(env_pairs),
         )
 
     fe_map: dict[str, FrontendServiceConfig] = {}

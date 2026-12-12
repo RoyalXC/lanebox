@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ipaddress
 import json
 import mimetypes
 from pathlib import Path
@@ -14,7 +15,7 @@ import urllib.parse
 import urllib.request
 
 from .. import __version__
-from ..config import LaneBoxConfig, service_default_xmx_map
+from ..config import ClusterNodeConfig, LaneBoxConfig, service_default_xmx_map
 from ..core.deploy_pipeline import DeployPipeline
 from ..core.lane_lifecycle import build_lane_matrix, build_lanes_summary, renew_lane_ttl
 from ..core.runtime_driver import DockerRuntimeDriver
@@ -72,9 +73,43 @@ class LaneBoxContext:
                 )
 
 
+def build_routes_snapshot(ctx: LaneBoxContext) -> dict[str, Any]:
+    """Build dynamic `{service: {tag: base_url}}` routing map from active non-sleeping backends."""
+    inst = ctx.instances.read()
+    nodes_by_id: dict[str, ClusterNodeConfig] = {n.id: n for n in ctx.cfg.cluster.nodes}
+    routes: dict[str, dict[str, str]] = {}
+    for meta in (inst.get("backend") or {}).values():
+        if not isinstance(meta, dict) or meta.get("sleeping"):
+            continue
+        svc = str(meta.get("service") or "").strip()
+        tag = str(meta.get("tag") or "").strip()
+        port = int(meta.get("http_port") or meta.get("xxl_port") or 0)
+        if not svc or not tag or tag == "baseline" or port <= 0:
+            continue
+        host = str(meta.get("xxl_host") or "").strip()
+        if not host:
+            node = nodes_by_id.get(str(meta.get("node_id") or ""))
+            if node is not None and node.mode == "ssh" and node.ip not in ("", "127.0.0.1", "localhost"):
+                host = node.ip
+            else:
+                host = "127.0.0.1"
+        routes.setdefault(svc, {})[tag] = f"http://{host}:{port}"
+    return {
+        "ok": True,
+        "lane_header": ctx.cfg.routing.lane_header,
+        "routes": routes,
+    }
+
+
 def create_http_server(ctx: LaneBoxContext, host: str = "127.0.0.1", port: int = 18099) -> ThreadingHTTPServer:
     """Create a configured `ThreadingHTTPServer` bound to `(host, port)`."""
     resolved_web = ctx.web_dir.resolve()
+    trusted_nets = []
+    for raw_cidr in ctx.cfg.security.trusted_internal_cidrs:
+        try:
+            trusted_nets.append(ipaddress.ip_network(raw_cidr, strict=False))
+        except ValueError:
+            continue
 
     class _Handler(BaseHTTPRequestHandler):
         server_version = f"LaneBox/{__version__}"
@@ -142,11 +177,18 @@ def create_http_server(ctx: LaneBoxContext, host: str = "127.0.0.1", port: int =
                 return None
             return parsed
 
-        def _is_loopback_direct(self) -> bool:
+        def _is_internal_trusted(self) -> bool:
             if self.headers.get("X-Forwarded-For") or self.headers.get("X-Real-IP"):
                 return False
             addr = str(self.client_address[0] or "")
-            return addr in {"127.0.0.1", "::1", "::ffff:127.0.0.1"}
+            if addr in {"127.0.0.1", "::1", "::ffff:127.0.0.1"}:
+                return True
+            clean_addr = addr[7:] if addr.startswith("::ffff:") else addr
+            try:
+                ip_obj = ipaddress.ip_address(clean_addr)
+            except ValueError:
+                return False
+            return any(ip_obj in net for net in trusted_nets)
 
         def _require_auth(self) -> Identity | None:
             ident = ctx.auth.authenticate(self.headers)
@@ -159,8 +201,8 @@ def create_http_server(ctx: LaneBoxContext, host: str = "127.0.0.1", port: int =
             return ident
 
         def _handle_config_proxy(self, path: str, query: str) -> None:
-            if not self._is_loopback_direct():
-                self._send_json(int(HTTPStatus.FORBIDDEN), {"error": "loopback internal proxy only"})
+            if not self._is_internal_trusted():
+                self._send_json(int(HTTPStatus.FORBIDDEN), {"error": "trusted internal proxy only"})
                 return
             rel = path.removeprefix("/internal/config-proxy/")
             parts = [urllib.parse.unquote(seg).strip() for seg in rel.split("/", 2)]
@@ -269,6 +311,13 @@ def create_http_server(ctx: LaneBoxContext, host: str = "127.0.0.1", port: int =
                 self._handle_config_proxy(path, parsed.query)
                 return
 
+            if path == "/internal/routes":
+                if not self._is_internal_trusted():
+                    self._send_json(int(HTTPStatus.FORBIDDEN), {"error": "trusted internal proxy only"})
+                    return
+                self._send_json(int(HTTPStatus.OK), build_routes_snapshot(ctx))
+                return
+
             if not path.startswith("/api/v1/"):
                 self._send_json(int(HTTPStatus.NOT_FOUND), {"error": "not found"})
                 return
@@ -319,6 +368,10 @@ def create_http_server(ctx: LaneBoxContext, host: str = "127.0.0.1", port: int =
                 force_ref = qs.get("refresh") == ["1"]
                 snaps = list(ctx.scheduler.probe_all_nodes(ctx.runtime, force_refresh=force_ref).values())
                 self._send_json(int(HTTPStatus.OK), {"ok": True, "nodes": snaps})
+                return
+
+            if path == "/api/v1/routes":
+                self._send_json(int(HTTPStatus.OK), build_routes_snapshot(ctx))
                 return
 
             if path == "/api/v1/lanes":
@@ -451,8 +504,8 @@ def create_http_server(ctx: LaneBoxContext, host: str = "127.0.0.1", port: int =
             path = parsed.path
 
             if path.startswith("/internal/xxl-proxy/"):
-                if not self._is_loopback_direct():
-                    self._send_json(int(HTTPStatus.FORBIDDEN), {"error": "loopback internal proxy only"})
+                if not self._is_internal_trusted():
+                    self._send_json(int(HTTPStatus.FORBIDDEN), {"error": "trusted internal proxy only"})
                     return
                 parts = [urllib.parse.unquote(seg).strip() for seg in path.removeprefix("/internal/xxl-proxy/").split("/")]
                 if len(parts) != 4 or parts[2] != "api" or parts[3] not in {"registry", "registryRemove", "callback"}:
@@ -610,6 +663,25 @@ def create_http_server(ctx: LaneBoxContext, host: str = "127.0.0.1", port: int =
                     req_body=body.get("body"),
                     timeout=timeout_val,
                 )
+                verify_svc = str(body.get("verify_service") or "").strip()
+                if verify_svc and ctx.runtime is not None:
+                    tr_id = str(payload.get("trace_id") or "").strip()
+                    matched = ""
+                    if tr_id:
+                        lcode, lpay = ctx.runtime.fetch_logs(
+                            verify_svc,
+                            str(payload.get("tag") or ""),
+                            lines=80,
+                            q=tr_id,
+                        )
+                        if lcode < 400:
+                            matched = str(lpay.get("logs") or "")
+                    payload["log_verification"] = {
+                        "service": verify_svc,
+                        "trace_id": tr_id,
+                        "matched": bool(matched),
+                        "sample": matched[:500],
+                    }
                 self._send_json(code, payload)
                 return
 

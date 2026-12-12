@@ -13,6 +13,7 @@ import urllib.request
 from typing import Any
 
 from cli.lanectl import _detect_local_git_plan, api_call, normalize_tag
+from lanebox import __version__
 
 PROTOCOL_VERSION = "2024-11-05"
 
@@ -60,6 +61,7 @@ TOOLS: list[dict[str, Any]] = [
                 "path": {"type": "string", "description": "Must start with '/'"},
                 "method": {"type": "string", "enum": ["GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS"]},
                 "body": {"type": "string"},
+                "verify_service": {"type": "string", "description": "Optional backend service to verify trace_id in container logs"},
             },
             "required": ["tag", "path"],
         },
@@ -193,6 +195,11 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {"refresh": {"type": "boolean"}},
         },
     },
+    {
+        "name": "lane_routes",
+        "description": "Fetch live dynamic service-to-lane route table for downstream fallback routers (read-only).",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
 ]
 
 
@@ -220,18 +227,15 @@ def dispatch_tool(name: str, args: dict[str, Any] | None) -> dict[str, Any]:
         clean = "baseline" if t == "baseline" else normalize_tag(t)
         return api_call(base, tok, "GET", f"/api/v1/lanes?tag={urllib.parse.quote(clean)}")
     if name == "lane_smoke":
-        return api_call(
-            base,
-            tok,
-            "POST",
-            "/api/v1/smoke",
-            body={
-                "tag": normalize_tag(str(p["tag"])),
-                "path": str(p["path"]),
-                "method": str(p.get("method") or "GET"),
-                "body": p.get("body"),
-            },
-        )
+        smoke_body: dict[str, Any] = {
+            "tag": normalize_tag(str(p["tag"])),
+            "path": str(p["path"]),
+            "method": str(p.get("method") or "GET"),
+            "body": p.get("body"),
+        }
+        if p.get("verify_service"):
+            smoke_body["verify_service"] = str(p["verify_service"])
+        return api_call(base, tok, "POST", "/api/v1/smoke", body=smoke_body)
     if name == "lane_logs_summary":
         svc, tag = str(p["service"]), normalize_tag(str(p["tag"]))
         return api_call(base, tok, "GET", f"/api/v1/logs/{urllib.parse.quote(svc)}/{urllib.parse.quote(tag)}/summary")
@@ -298,6 +302,8 @@ def dispatch_tool(name: str, args: dict[str, Any] | None) -> dict[str, Any]:
     if name == "lane_nodes":
         q = "?refresh=1" if p.get("refresh") else ""
         return api_call(base, tok, "GET", f"/api/v1/nodes{q}")
+    if name == "lane_routes":
+        return api_call(base, tok, "GET", "/api/v1/routes")
 
     raise ValueError(f"Unknown tool: {name}")
 
@@ -320,7 +326,7 @@ def handle_rpc_message(msg: dict[str, Any]) -> dict[str, Any] | None:
             "result": {
                 "protocolVersion": PROTOCOL_VERSION,
                 "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "lanebox-mcp", "version": "0.1.0"},
+                "serverInfo": {"name": "lanebox-mcp", "version": __version__},
             },
         }
     if method == "ping":

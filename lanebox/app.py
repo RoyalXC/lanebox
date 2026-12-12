@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
+import re
 import sys
 
 from .api.server import LaneBoxContext, create_http_server
@@ -93,6 +94,12 @@ def main(argv: list[str] | None = None) -> int:
     p_val = sub.add_parser("validate", help="Validate lanebox.yaml configuration")
     p_val.add_argument("--config", required=True, help="Path to lanebox.yaml")
 
+    p_init = sub.add_parser("init", help="Generate a starter lanebox.yaml file")
+    p_init.add_argument("--project", default="my-team-lanes", help="Project name")
+    p_init.add_argument("--domain", default="lane.example.test", help="Wildcard base domain")
+    p_init.add_argument("--out", default="./lanebox.yaml", help="Target output YAML path")
+    p_init.add_argument("--force", action="store_true", help="Overwrite existing output file")
+
     p_srv = sub.add_parser("serve", help="Start LaneBox HTTP control plane")
     p_srv.add_argument("--config", required=True, help="Path to lanebox.yaml")
     p_srv.add_argument("--host", default="127.0.0.1", help="Bind address (default 127.0.0.1)")
@@ -106,6 +113,53 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     args = parser.parse_args(argv)
+    if args.command == "init":
+        proj = str(args.project or "").strip()
+        dom = str(args.domain or "").strip().lower().lstrip(".")
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}", proj):
+            print(f"Invalid --project name: {proj!r}", file=sys.stderr)
+            return 2
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.-]{1,127}", dom):
+            print(f"Invalid --domain: {dom!r}", file=sys.stderr)
+            return 2
+        out_path = Path(args.out).expanduser().resolve()
+        if out_path.exists() and not args.force:
+            print(f"File already exists: {out_path} (pass --force to overwrite)", file=sys.stderr)
+            return 2
+        tmpl_path = Path(__file__).resolve().parent.parent / "lanebox.example.yaml"
+        if tmpl_path.is_file():
+            content = tmpl_path.read_text(encoding="utf-8")
+            content = content.replace("name: acme-test-lanes", f"name: {proj}")
+            content = content.replace("lane.example.test", dom)
+        else:
+            content = (
+                "project:\n"
+                f"  name: {proj}\n"
+                f"  base_domain: {dom}\n"
+                "  upstream_gateway: http://127.0.0.1:8080\n"
+                "  smoke_ingress_base: http://127.0.0.1:8080\n"
+                "  default_entry_path: /\n"
+                "  ttl_days: 3\n"
+                "routing:\n"
+                "  lane_header: X-Lane-Tag\n"
+                "  tag_sources: [subdomain, header, cookie]\n"
+                "security:\n"
+                "  auth_mode: local_token\n"
+                "  admin_token_env: LANEBOX_ADMIN_TOKEN\n"
+                "  enable_local_ca: true\n"
+                "cluster:\n"
+                "  min_free_mem_mb: 1536\n"
+                "  nodes:\n"
+                "    - id: node-1\n"
+                "      mode: local\n"
+                "      ip: 127.0.0.1\n"
+                "      max_containers: 8\n"
+            )
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(content, encoding="utf-8")
+        print(f"Initialized LaneBox config at {out_path}")
+        return 0
+
     cfg_path = Path(args.config).expanduser().resolve()
     if args.command == "validate":
         try:

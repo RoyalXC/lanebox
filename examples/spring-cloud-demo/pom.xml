@@ -4,7 +4,7 @@
   <modelVersion>4.0.0</modelVersion>
   <groupId>io.lanebox.demo</groupId>
   <artifactId>lanebox-spring-demo</artifactId>
-  <version>0.1.0-SNAPSHOT</version>
+  <version>0.3.0</version>
   <packaging>pom</packaging>
   <name>LaneBox Spring Cloud 3-Minute Demo</name>
 
@@ -18,7 +18,7 @@
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
     <maven.compiler.release>17</maven.compiler.release>
     <spring-boot.version>3.4.3</spring-boot.version>
-    <lanebox-starter.version>0.1.0-SNAPSHOT</lanebox-starter.version>
+    <lanebox-starter.version>0.3.0</lanebox-starter.version>
   </properties>
 
   <dependencyManagement>

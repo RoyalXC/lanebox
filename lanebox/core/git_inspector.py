@@ -85,3 +85,42 @@ def detect_sql_changes(
                     hits.add(p)
 
     return sorted(hits)[:limit]
+
+
+def _resolve_base_ref(repo_dir: Path, base_branch: str = "main") -> str:
+    for cand in (
+        f"refs/remotes/origin/{base_branch}",
+        base_branch,
+        "refs/remotes/origin/main",
+        "main",
+        "refs/remotes/origin/master",
+        "master",
+    ):
+        if _run_git(repo_dir, "rev-parse", "--verify", "--quiet", cand).returncode == 0:
+            return cand
+    return ""
+
+
+def count_commits_behind(repo_dir: Path, *, target_ref: str = "HEAD", base_branch: str = "main") -> int:
+    """Return number of commits `target_ref` is behind `base_branch` (`0` if up to date or unavailable)."""
+    base_ref = _resolve_base_ref(repo_dir, base_branch=base_branch)
+    if not base_ref:
+        return 0
+    proc = _run_git(repo_dir, "rev-list", "--count", f"{target_ref}..{base_ref}")
+    if proc.returncode != 0:
+        return 0
+    try:
+        return max(0, int(proc.stdout.strip() or "0"))
+    except ValueError:
+        return 0
+
+
+def is_commit_merged_into_base(repo_dir: Path, commit_sha: str, *, base_branch: str = "main") -> bool:
+    """Return True if `commit_sha` is an ancestor of `base_branch` (`origin/main` or `main`)."""
+    sha = str(commit_sha or "").strip()
+    if not sha or not (repo_dir / ".git").exists():
+        return False
+    base_ref = _resolve_base_ref(repo_dir, base_branch=base_branch)
+    if not base_ref:
+        return False
+    return _run_git(repo_dir, "merge-base", "--is-ancestor", sha, base_ref).returncode == 0

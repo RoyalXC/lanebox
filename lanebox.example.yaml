@@ -17,9 +17,11 @@ security:
   auth_mode: local_token
   admin_token_env: LANEBOX_ADMIN_TOKEN
   enable_local_ca: true
+  trusted_internal_cidrs: ["127.0.0.1/32", "172.17.0.0/16"]
 
 cluster:
   min_free_mem_mb: 1536
+  auto_teardown_merged: false
   sql_change_patterns:
     - "\\.sql$"
     - "/db/migration/"
@@ -43,6 +45,9 @@ services:
       build_args: "-pl order-app -am"
       health_path: /actuator/health
       default_xmx: 1024m
+      container_port: 8080
+      docker_image: eclipse-temurin:17-jre-alpine
+      network_mode: bridge
       plugins: [xxl_job]
     auth-service:
       repo_url: https://github.com/example-org/auth-service.git

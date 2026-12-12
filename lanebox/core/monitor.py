@@ -12,6 +12,7 @@ from ..config import LaneBoxConfig
 from ..plugins.base import Notifier
 from ..store.instances_repo import InstancesRepo
 from ..store.sqlite_store import SQLiteStore
+from .git_inspector import is_commit_merged_into_base
 from .lane_lifecycle import _parse_iso
 from .runtime_driver import DockerRuntimeDriver
 from .scheduler import NodeScheduler
@@ -86,6 +87,32 @@ class LaneMonitor:
             tag = str(meta.get("tag") or "")
             if not svc or not tag or tag == "baseline":
                 continue
+
+            if self.cfg.cluster.auto_teardown_merged and auto_reap and not meta.get("demo_static"):
+                wt_raw = str(meta.get("worktree_dir") or "").strip()
+                csha = str(meta.get("commit") or "").strip()
+                if wt_raw and csha and Path(wt_raw).is_dir() and is_commit_merged_into_base(Path(wt_raw), csha):
+                    sc, _ = self.runtime.teardown_service(
+                        svc,
+                        tag,
+                        operator="system-merge-reaper",
+                        work_dir=self.work_dir,
+                    )
+                    if sc < 400:
+                        reaped.append(key)
+                        self._emit(
+                            event="merged_auto_teardown",
+                            title=f"Merged Branch Auto-Teardown · {svc} [{tag}]",
+                            lines=[
+                                f"**Service**: `{svc}`",
+                                f"**Lane**: `{tag}`",
+                                f"**Commit**: `{csha}` merged into base branch",
+                            ],
+                            dedup_key=f"merged_reap:{key}:{csha}",
+                            cooldown_sec=86400,
+                            color="green",
+                        )
+                    continue
 
             exp_str = str(meta.get("expires_at") or "").strip()
             exp_dt = _parse_iso(exp_str)

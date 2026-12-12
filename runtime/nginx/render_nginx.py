@@ -19,6 +19,7 @@ def render_nginx_config(
     cfg: LaneBoxConfig,
     *,
     control_upstream: str = "http://127.0.0.1:18099",
+    frontends_root: str = "/var/lib/lanebox/workspace/frontends",
     tls: bool = False,
     cert_path: str = "/etc/lanebox/tls/wildcard.crt",
     key_path: str = "/etc/lanebox/tls/wildcard.key",
@@ -29,12 +30,18 @@ def render_nginx_config(
     lane_header = cfg.routing.lane_header
     nginx_hdr_var = "$http_" + lane_header.lower().replace("-", "_")
     upstream_gw = (cfg.project.upstream_gateway or "http://127.0.0.1:8080").rstrip("/")
+    fe_root = str(frontends_root or "/var/lib/lanebox/workspace/frontends").rstrip("/") or "/var/lib/lanebox/workspace/frontends"
     inject_overlay = any(f.inject_overlay for f in cfg.frontend_services.values())
 
     overlay_block = ""
+    static_overlay = ""
     if inject_overlay:
         overlay_block = (
             "      proxy_set_header Accept-Encoding \"\";\n"
+            "      sub_filter '</body>' '<script src=\"/__lanebox/assets/overlay/lane-overlay.js\"></script></body>';\n"
+            "      sub_filter_once on;\n"
+        )
+        static_overlay = (
             "      sub_filter '</body>' '<script src=\"/__lanebox/assets/overlay/lane-overlay.js\"></script></body>';\n"
             "      sub_filter_once on;\n"
         )
@@ -77,6 +84,10 @@ def render_nginx_config(
         "    default $subdomain_lane;\n"
         f"    \"\" {nginx_hdr_var};\n"
         "  }\n\n"
+        "  map $subdomain_lane $lane_fe_dir {\n"
+        "    default \"/$subdomain_lane\";\n"
+        "    \"\" \"/__baseline_miss__\";\n"
+        "  }\n\n"
         f"{http_redirect}"
         "  server {\n"
         f"{listen_line}\n"
@@ -100,6 +111,12 @@ def render_nginx_config(
         "      proxy_set_header X-Forwarded-Proto $scheme;\n"
         "    }\n\n"
         "    location / {\n"
+        f"      root {fe_root};\n"
+        "      error_page 404 = @upstream_fallback;\n"
+        "      try_files $lane_fe_dir$uri $lane_fe_dir$uri/ $lane_fe_dir/index.html =404;\n"
+        f"{static_overlay}"
+        "    }\n\n"
+        "    location @upstream_fallback {\n"
         f"      proxy_pass {upstream_gw};\n"
         "      proxy_set_header Host $http_host;\n"
         f"      proxy_set_header {lane_header} $effective_lane_tag;\n"
@@ -116,6 +133,11 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Render LaneBox Edge Nginx config from lanebox.yaml")
     parser.add_argument("--config", required=True, help="Path to lanebox.yaml")
     parser.add_argument("--control-upstream", default="http://127.0.0.1:18099", help="LaneBox control plane URL")
+    parser.add_argument(
+        "--frontends-root",
+        default="/var/lib/lanebox/workspace/frontends",
+        help="Directory holding deployed frontend lane static bundles (<frontends_root>/<tag>)",
+    )
     parser.add_argument("--tls", action="store_true", help="Enable HTTPS server blocks")
     parser.add_argument("--cert", default="/etc/lanebox/tls/wildcard.crt", help="TLS certificate path")
     parser.add_argument("--key", default="/etc/lanebox/tls/wildcard.key", help="TLS private key path")
@@ -126,6 +148,7 @@ def main(argv: list[str] | None = None) -> int:
     rendered = render_nginx_config(
         cfg,
         control_upstream=args.control_upstream,
+        frontends_root=args.frontends_root,
         tls=args.tls,
         cert_path=args.cert,
         key_path=args.key,

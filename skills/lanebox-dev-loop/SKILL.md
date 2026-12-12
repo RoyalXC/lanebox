@@ -5,18 +5,18 @@ description: Coding Agent workflow for LaneBox side-car microservice testing. Us
 
 # LaneBox Dev-Test Loop
 
-Use either the **LaneBox MCP Server** (`lanebox-mcp`, 15 tools) or the zero-dependency CLI (`cli/lanectl.py --json`) to validate feature branches against an isolated side-car swimlane without touching shared test CI or Kubernetes baseline deployments.
+Use either the **LaneBox MCP Server** (`lanebox-mcp`, 16 tools) or the zero-dependency CLI (`cli/lanectl.py --json`) to validate feature branches against an isolated side-car swimlane without touching shared test CI or Kubernetes baseline deployments.
 
 ## Recommended Agent Verification Workflow
 
 1. **Preflight & Node Headroom (`lane_plan`, `lane_nodes` / `lanectl plan`, `lanectl nodes`)**
-   - Check uncommitted changes, normalized DNS lane tag, `sql_changes` (warn if migrations changed vs `main`), and available worker node RAM.
+   - Check uncommitted changes, normalized DNS lane tag, `behind_base_commits`, `sql_changes` (warn if migrations changed vs `main`), and available worker node RAM.
 2. **Deploy Changed Service(s) (`lane_deploy` / `lanectl deploy --wait`)**
    - Deploy only the modified backend/frontend service(s) into the feature lane (protected branches `main`/`master` are rejected by default).
-3. **Inspect Lane Matrix (`lane_matrix` / `lanectl lanes --tag <tag>`)**
+3. **Inspect Lane Matrix & Live Service Routes (`lane_matrix`, `lane_routes` / `lanectl lanes --tag <tag>`, `lanectl routes`)**
    - Confirm changed services hit the swimlane while untouched services automatically fall back to the shared baseline.
-4. **End-to-End Smoke Probe (`lane_smoke` / `lanectl smoke`)**
-   - Send a probe through the local edge ingress (`--tag <tag> --path /api/...`) and verify HTTP status, latency, and `trace_id`.
+4. **End-to-End Smoke Probe (`lane_smoke` / `lanectl smoke --verify-service <svc>`)**
+   - Send a probe through the local edge ingress (`--tag <tag> --path /api/...`) and optionally pass `--verify-service <service>` to correlate `trace_id` inside container logs alongside HTTP status and latency.
 5. **Log Triage (`lane_logs_summary` -> `lane_logs_query`)**
    - Start with `logs-summary` to see `ERROR`/`WARN` counts and top exception signatures before querying detailed lines.
 6. **Direct Scheduled Job Verification (`lane_xxl_list` -> `lane_xxl_trigger`)**

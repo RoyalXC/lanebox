@@ -1,0 +1,31 @@
+[Unit]
+Description=LaneBox Swimlane Control Plane
+Documentation=https://github.com/RoyalXC/lanebox
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=lanebox
+Group=lanebox
+WorkingDirectory=/opt/lanebox
+EnvironmentFile=-/etc/lanebox/lanebox.env
+ExecStart=/usr/bin/python3 -m lanebox serve --config /etc/lanebox/lanebox.yaml --host 127.0.0.1 --port 18099 --data-dir /var/lib/lanebox
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=30
+
+# Security hardening (adjust ReadWritePaths if custom build workspaces live elsewhere)
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+ReadWritePaths=/var/lib/lanebox /opt/lanebox
+
+[Install]
+WantedBy=multi-user.target

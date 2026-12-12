@@ -274,10 +274,11 @@ class DockerRuntimeDriver:
         env_vars: dict[str, str] | None = None,
         java_opts_extra: list[str] | None = None,
         image: str = "eclipse-temurin:17-jre-alpine",
+        network_mode: str = "bridge",
         health_path: str = "/actuator/health",
         health_timeout: int = 30,
     ) -> tuple[bool, dict[str, Any]]:
-        """Launch or replace a backend container on `node` and optionally poll its HTTP health check."""
+        """Launch or replace a backend container on local or remote SSH `node` and optionally poll health."""
         err = self._validate_target(service, tag)
         if err:
             return False, {"error": err[1]["error"]}
@@ -288,15 +289,38 @@ class DockerRuntimeDriver:
         cport = int(container_port)
         if not (1 <= hport <= 65535 and 1 <= cport <= 65535):
             return False, {"error": "invalid port range"}
+        nmode = str(network_mode or "bridge").strip().lower()
+        if nmode not in {"bridge", "host"}:
+            return False, {"error": f"unsupported network_mode: {network_mode!r}"}
         art = Path(artifact_path).expanduser().resolve()
         if not art.exists():
             return False, {"error": f"artifact not found: {art}"}
 
+        is_remote = node.mode == "ssh" and node.ip not in ("", "127.0.0.1", "localhost")
+        mount_src = str(art)
+        if is_remote:
+            remote_dir = f"/opt/lanebox/artifacts/{service}/{tag}"
+            remote_art = f"{remote_dir}/{art.name}"
+            mk = self.run_on_node(node, ["mkdir", "-p", remote_dir], timeout=15)
+            if mk.returncode != 0:
+                return False, {"error": f"remote mkdir failed: {(mk.stderr or mk.stdout).strip()[:200]}"}
+            scp_proc = self._runner(
+                ["scp", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", str(art), f"{node.ip}:{remote_art}"],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            if scp_proc.returncode != 0:
+                return False, {"error": f"scp artifact sync failed: {(scp_proc.stderr or scp_proc.stdout).strip()[:200]}"}
+            mount_src = remote_art
+
         cname = self.container_name(service, tag)
         self.run_on_node(node, ["docker", "rm", "-f", cname], timeout=15)
 
+        eff_cport = hport if nmode == "host" else cport
         xms_num = max(128, int(int(xmx[:-1]) * (1024 if xmx.lower().endswith("g") else 1) // 2))
-        java_opts_parts = [f"-Xms{xms_num}m", f"-Xmx{xmx}", "-XX:+UseSerialGC", f"-Dserver.port={cport}"]
+        java_opts_parts = [f"-Xms{xms_num}m", f"-Xmx{xmx}", "-XX:+UseSerialGC", f"-Dserver.port={eff_cport}"]
         for flag in java_opts_extra or []:
             s = str(flag or "").strip()
             if s and "\n" not in s and "\r" not in s:
@@ -304,29 +328,34 @@ class DockerRuntimeDriver:
 
         merged_env: dict[str, str] = {
             "LANEBOX_TAG": tag,
-            "SERVER_PORT": str(cport),
+            "SERVER_PORT": str(eff_cport),
             "JAVA_OPTS": " ".join(java_opts_parts),
         }
         for ek, ev in (env_vars or {}).items():
             if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(ek)):
                 merged_env[str(ek)] = str(ev)
 
-        cmd: list[str] = [
-            "docker",
-            "run",
-            "-d",
-            "--name",
-            cname,
-            "--restart",
-            "unless-stopped",
-            "-p",
-            f"127.0.0.1:{hport}:{cport}",
-            "-v",
-            f"{art}:/app/app.jar:ro",
-        ]
+        cmd: list[str] = ["docker", "run", "-d", "--name", cname, "--restart", "unless-stopped"]
+        if nmode == "host":
+            cmd.extend(["--network", "host"])
+        else:
+            bind_ip = node.ip if is_remote else "127.0.0.1"
+            cmd.extend(
+                [
+                    "-p",
+                    f"{bind_ip}:{hport}:{cport}",
+                    "--add-host=host.docker.internal:host-gateway",
+                ]
+            )
+        is_jar = art.suffix.lower() == ".jar"
+        container_art = "/app/app.jar" if is_jar else "/app/service-bin"
+        cmd.extend(["-v", f"{mount_src}:{container_art}:ro"])
         for ek, ev in sorted(merged_env.items()):
             cmd.extend(["-e", f"{ek}={ev}"])
-        cmd.extend([image, "sh", "-c", "exec java $JAVA_OPTS -jar /app/app.jar"])
+        if is_jar:
+            cmd.extend([image, "sh", "-c", "exec java $JAVA_OPTS -jar /app/app.jar"])
+        else:
+            cmd.extend([image, "sh", "-c", "cp /app/service-bin /tmp/lane-svc && chmod +x /tmp/lane-svc && exec /tmp/lane-svc"])
 
         try:
             proc = self.run_on_node(node, cmd, timeout=45)
@@ -362,7 +391,7 @@ class DockerRuntimeDriver:
                     "error": f"health check timed out on {probe_url}: {last_err}",
                 }
 
-        return True, {"container_name": cname, "http_port": hport, "node_id": node.id}
+        return True, {"container_name": cname, "http_port": hport, "node_id": node.id, "network_mode": nmode}
 
     def teardown_service(
         self,
@@ -386,6 +415,8 @@ class DockerRuntimeDriver:
         cname = self.resolve_container_name(service, tag, meta)
         try:
             self.run_on_node(node, ["docker", "rm", "-f", cname], timeout=20)
+            if node.mode == "ssh" and node.ip not in ("", "127.0.0.1", "localhost"):
+                self.run_on_node(node, ["rm", "-rf", f"/opt/lanebox/artifacts/{service}/{tag}"], timeout=15)
         except FileNotFoundError:
             pass
 

@@ -1,5 +1,7 @@
 package io.lanebox.spring;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
@@ -8,7 +10,7 @@ import org.springframework.web.client.RestTemplate;
 
 import java.util.List;
 
-/** Spring Boot auto-configuration wiring LaneBox filter, router, and interceptor-backed RestTemplate. */
+/** Spring Boot auto-configuration wiring LaneBox filter, dynamic/static router, and interceptor-backed RestTemplate. */
 @AutoConfiguration
 @EnableConfigurationProperties(LaneBoxProperties.class)
 public class LaneBoxAutoConfiguration {
@@ -21,8 +23,11 @@ public class LaneBoxAutoConfiguration {
 
     @Bean
     @ConditionalOnMissingBean
-    public LaneServiceRouter laneServiceRouter(LaneBoxProperties props) {
-        return new LaneServiceRouter(props);
+    public LaneServiceRouter laneServiceRouter(
+            LaneBoxProperties props,
+            ObjectProvider<ObjectMapper> mapperProvider
+    ) {
+        return new LaneServiceRouter(props, mapperProvider.getIfAvailable(ObjectMapper::new));
     }
 
     @Bean

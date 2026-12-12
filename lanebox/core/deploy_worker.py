@@ -10,12 +10,13 @@ import subprocess
 from typing import Any, Callable
 
 from ..config import LaneBoxConfig, default_xmx_for_service
+from ..plugins.builders.custom_shell import CustomShellBuildRunner
 from ..plugins.builders.maven import MavenBuildRunner
 from ..plugins.builders.node_pnpm import PnpmBuildRunner
 from ..plugins.registries.nacos import NacosRegistryAdapter
 from ..store.instances_repo import InstancesRepo
 from ..store.sqlite_store import SQLiteStore, now_iso
-from .git_inspector import detect_sql_changes, normalize_tag
+from .git_inspector import count_commits_behind, detect_sql_changes, normalize_tag
 from .runtime_driver import DockerRuntimeDriver
 from .scheduler import NodeScheduler
 
@@ -100,11 +101,13 @@ class DeployWorker:
             target_commit="HEAD",
             patterns=self.cfg.cluster.sql_change_patterns,
         )
+        behind_commits = count_commits_behind(wt_dir, target_ref="HEAD")
         return True, {
             "worktree_dir": wt_dir,
             "commit_sha": commit_sha,
             "changed_files": changed_files,
             "sql_changes": sql_changes,
+            "behind_base_commits": behind_commits,
         }
 
     def _allocate_host_port(self, service: str, tag: str, node_id: str) -> int:
@@ -169,29 +172,35 @@ class DeployWorker:
         commit_sha: str = git_info["commit_sha"]
         changed_files: list[str] = git_info["changed_files"]
         sql_changes: list[str] = git_info["sql_changes"]
+        behind_base_commits: int = int(git_info.get("behind_base_commits") or 0)
 
         self.store.upsert_job(job_id, status="running", stage="building", commit_sha=commit_sha)
         expires_at = (datetime.now(timezone.utc) + timedelta(days=self.cfg.project.ttl_days)).isoformat(timespec="seconds")
 
         if kind == "frontend":
+            fe_cfg = self.cfg.frontend_services[service]
             inst = self.instances.read()
             prev_fe = (inst.get("frontend") or {}).get(tag) or {}
             prev_hash = str((prev_fe if isinstance(prev_fe, dict) else {}).get("lockfile_hash") or "")
-            pbr = PnpmBuildRunner(runner=self._cmd_runner)
-            bres = pbr.build(
-                service=service,
-                branch=branch,
-                workspace_dir=str(wt_dir),
-                force_clean=force_clean,
-                prev_hash=prev_hash,
-            )
+            if fe_cfg.builder == "custom_shell":
+                crunner = CustomShellBuildRunner(command="npm run build", runner=self._cmd_runner)
+                bres = crunner.build(service=service, branch=branch, workspace_dir=str(wt_dir), tag=tag, force_clean=force_clean)
+            else:
+                pbr = PnpmBuildRunner(runner=self._cmd_runner)
+                bres = pbr.build(
+                    service=service,
+                    branch=branch,
+                    workspace_dir=str(wt_dir),
+                    force_clean=force_clean,
+                    prev_hash=prev_hash,
+                )
             if not bres.get("ok"):
                 return {
                     "ok": False,
                     "stage": "building",
-                    "failure_summary": str(bres.get("output_tail") or "frontend build failed")[-400:],
+                    "failure_summary": str(bres.get("output_tail") or bres.get("stderr_tail") or "frontend build failed")[-400:],
                 }
-            src_dist = Path(str(bres["artifact_path"]))
+            src_dist = Path(str(bres["artifact_path"] or (wt_dir / "dist")))
             dest_dist = (self.workspace_root / "frontends" / tag).resolve()
             if dest_dist.exists():
                 shutil.rmtree(dest_dist, ignore_errors=True)
@@ -207,7 +216,9 @@ class DeployWorker:
                     "commit": commit_sha,
                     "operator": operator,
                     "dist_path": str(dest_dist),
+                    "worktree_dir": str(wt_dir),
                     "lockfile_hash": str(bres.get("lockfile_hash") or ""),
+                    "behind_base_commits": behind_base_commits,
                     "deployed_at": now_iso(),
                     "expires_at": expires_at,
                 }
@@ -216,21 +227,25 @@ class DeployWorker:
             self.store.record_audit(operator, "deploy_ready", target=service, tag=tag, detail=f"frontend commit={commit_sha}")
             return {"ok": True, "commit_sha": commit_sha, "artifact_path": str(dest_dist)}
 
-        # Backend Maven build + schedule + container start
+        # Backend build (Maven or custom_shell) + schedule + container start
         svc_cfg = self.cfg.backend_services[service]
-        mvn = MavenBuildRunner(build_args=svc_cfg.build_args, runner=self._cmd_runner)
-        bres = mvn.build(
-            service=service,
-            branch=branch,
-            workspace_dir=str(wt_dir),
-            force_clean=force_clean,
-            changed_files=changed_files,
-        )
+        if svc_cfg.builder == "custom_shell":
+            crunner = CustomShellBuildRunner(command=svc_cfg.build_args, runner=self._cmd_runner)
+            bres = crunner.build(service=service, branch=branch, workspace_dir=str(wt_dir), tag=tag, force_clean=force_clean)
+        else:
+            mvn = MavenBuildRunner(build_args=svc_cfg.build_args, runner=self._cmd_runner)
+            bres = mvn.build(
+                service=service,
+                branch=branch,
+                workspace_dir=str(wt_dir),
+                force_clean=force_clean,
+                changed_files=changed_files,
+            )
         if not bres.get("ok") or not bres.get("artifact_path"):
-            detail = bres.get("stderr_tail") or bres.get("stdout_tail") or "maven build produced no target JAR"
+            detail = bres.get("stderr_tail") or bres.get("stdout_tail") or bres.get("error") or "build produced no artifact"
             return {"ok": False, "stage": "building", "failure_summary": str(detail)[-400:]}
 
-        jar_path = Path(str(bres["artifact_path"])).resolve()
+        art_path = Path(str(bres["artifact_path"])).resolve()
         self.store.upsert_job(job_id, status="running", stage="starting", commit_sha=commit_sha)
 
         probes = self.scheduler.probe_all_nodes(self.runtime) if hasattr(self.scheduler, "probe_all_nodes") else {}
@@ -241,13 +256,15 @@ class DeployWorker:
         host_port = self._allocate_host_port(service, tag, node.id)
         xmx = str(job.get("jvm_xmx") or "").strip() or default_xmx_for_service(self.cfg, service)
 
-        env_vars: dict[str, str] = {}
+        control_host = "host.docker.internal" if svc_cfg.network_mode == "bridge" and node.mode != "ssh" else "127.0.0.1"
+        env_vars: dict[str, str] = dict(svc_cfg.env)
+        env_vars["LANEBOX_CONTROL_URL"] = f"http://{control_host}:{self.control_port}"
         cp_cfg = self.cfg.adapters.get("config_proxy") or {}
         if cp_cfg.get("enabled"):
-            env_vars["SPRING_CLOUD_CONFIG_URI"] = f"http://127.0.0.1:{self.control_port}/internal/config-proxy/{service}/{tag}"
+            env_vars["SPRING_CLOUD_CONFIG_URI"] = f"http://{control_host}:{self.control_port}/internal/config-proxy/{service}/{tag}"
         xxl_cfg = self.cfg.adapters.get("xxl_job") or {}
         if xxl_cfg.get("enabled") or "xxl_job" in svc_cfg.plugins:
-            env_vars["XXL_JOB_ADMIN_ADDRESSES"] = f"http://127.0.0.1:{self.control_port}/internal/xxl-proxy/{service}/{tag}"
+            env_vars["XXL_JOB_ADMIN_ADDRESSES"] = f"http://{control_host}:{self.control_port}/internal/xxl-proxy/{service}/{tag}"
 
         java_flags: list[str] = []
         nacos_cfg = self.cfg.adapters.get("nacos") or {}
@@ -263,11 +280,14 @@ class DeployWorker:
             service=service,
             tag=tag,
             node=node,
-            artifact_path=jar_path,
+            artifact_path=art_path,
             host_port=host_port,
+            container_port=svc_cfg.container_port,
             jvm_xmx=xmx,
             env_vars=env_vars,
             java_opts_extra=java_flags,
+            image=svc_cfg.docker_image,
+            network_mode=svc_cfg.network_mode,
             health_path=svc_cfg.health_path,
             health_timeout=self.health_timeout,
         )
@@ -286,8 +306,10 @@ class DeployWorker:
                 "http_port": host_port,
                 "container_name": str(start_info.get("container_name") or self.runtime.container_name(service, tag)),
                 "container_status": "Up (healthy)",
-                "artifact_path": str(jar_path),
+                "artifact_path": str(art_path),
+                "worktree_dir": str(wt_dir),
                 "sql_changes": sql_changes,
+                "behind_base_commits": behind_base_commits,
                 "deployed_at": now_iso(),
                 "expires_at": expires_at,
             }
@@ -301,4 +323,4 @@ class DeployWorker:
             node_id=node.id,
             detail=f"port={host_port} xmx={xmx} commit={commit_sha}",
         )
-        return {"ok": True, "commit_sha": commit_sha, "artifact_path": str(jar_path), "http_port": host_port}
+        return {"ok": True, "commit_sha": commit_sha, "artifact_path": str(art_path), "http_port": host_port}

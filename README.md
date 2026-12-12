@@ -66,13 +66,13 @@ docker compose up --build -d
 
 ```bash
 docker build -t lanebox:local .
-# Or pull published release image: docker pull ghcr.io/royalxc/lanebox:v0.2.0
+# Or pull published release image: docker pull ghcr.io/royalxc/lanebox:v0.3.0
 
 docker run -d --name lanebox-control \
   -p 18099:18099 \
   -e LANEBOX_ADMIN_TOKEN="dev-admin-token" \
   -v lanebox-data:/var/lib/lanebox \
-  ghcr.io/royalxc/lanebox:v0.2.0
+  ghcr.io/royalxc/lanebox:v0.3.0
 ```
 
 ### Option C: Zero-Dependency Local Python & `lanectl` CLI
@@ -80,20 +80,22 @@ docker run -d --name lanebox-control \
 LaneBox's control plane and CLI require **Python 3.11+ with zero third-party runtime dependencies**:
 
 ```bash
-# 1. Validate declarative configuration
-python3 -m lanebox validate --config lanebox.example.yaml
+# 1. Bootstrap & validate declarative configuration
+python3 -m lanebox init --project my-app --domain lane.example.test --out lanebox.yaml
+python3 -m lanebox validate --config lanebox.yaml
 
-# 2. Start the control plane locally (with background health/TTL monitor)
+# 2. Start the control plane locally (with background health/TTL/merge-reap monitor)
 export LANEBOX_ADMIN_TOKEN="dev-admin-token"
-python3 -m lanebox serve --config lanebox.example.yaml --host 127.0.0.1 --port 18099 --data-dir ./data
+python3 -m lanebox serve --config lanebox.yaml --host 127.0.0.1 --port 18099 --data-dir ./data
 
-# 3. Inspect nodes, deploy a branch, run SSRF-safe smoke tests, trigger @XxlJob, or tear down via CLI
+# 3. Inspect nodes, routes, plan, deploy, run trace-verified smoke tests, trigger @XxlJob, or tear down via CLI
 export LANEBOX_URL="http://127.0.0.1:18099"
 export LANEBOX_TOKEN="dev-admin-token"
 python3 cli/lanectl.py nodes --json
+python3 cli/lanectl.py routes --json
 python3 cli/lanectl.py plan --repo . --json
 python3 cli/lanectl.py deploy --service order-service --branch feat/order-discount --wait --json
-python3 cli/lanectl.py smoke --tag feat-order-discount --path /api/orders/1001 --json
+python3 cli/lanectl.py smoke --tag feat-order-discount --path /api/orders/1001 --verify-service order-service --json
 python3 cli/lanectl.py xxl-trigger --service order-service --tag feat-order-discount --handler orderSyncDemoJob --wait --json
 python3 cli/lanectl.py tokens --action issue --operator alice --label ci
 python3 cli/lanectl.py teardown --tag feat-order-discount
@@ -101,7 +103,7 @@ python3 cli/lanectl.py teardown --tag feat-order-discount
 
 ### Option D: Zero-Dependency Stdio MCP Server (Claude Code / Cursor / Codex / Antigravity)
 
-Configure your coding agent directly with Python stdlib (`mcp/server.py`, **15 tools** including `lane_deploy`, `lane_teardown`, `lane_nodes`, `lane_smoke`, `lane_logs_summary`, `lane_xxl_trigger`, `lane_sleep`, `lane_wake`, `lane_renew`) and [skills/lanebox-dev-loop/SKILL.md](./skills/lanebox-dev-loop/SKILL.md):
+Configure your coding agent directly with Python stdlib (`mcp/server.py`, **16 tools** including `lane_deploy`, `lane_teardown`, `lane_nodes`, `lane_routes`, `lane_smoke`, `lane_logs_summary`, `lane_xxl_trigger`, `lane_sleep`, `lane_wake`, `lane_renew`) and [skills/lanebox-dev-loop/SKILL.md](./skills/lanebox-dev-loop/SKILL.md):
 
 ```json
 {
@@ -118,21 +120,23 @@ Configure your coding agent directly with Python stdlib (`mcp/server.py`, **15 t
 }
 ```
 
-### Option E: Edge Proxy, Config Proxy & Background Supervisor
+### Option E: Edge Proxy, Dynamic Routing & Production Operations
 
-- Generate local dev Root CA + wildcard certs and render Edge Nginx with `X-Lane-Tag` + overlay injection:
+- Generate local dev Root CA + wildcard certs and render Edge Nginx with `X-Lane-Tag`, overlay injection, and optional deployed frontend static fallback (`--frontends-root`):
   ```bash
   ./runtime/nginx/tls-ca.sh --domain lane.example.test --out-dir ./tls
-  python3 runtime/nginx/render_nginx.py --config lanebox.example.yaml --tls --out ./nginx.conf
+  python3 runtime/nginx/render_nginx.py --config lanebox.example.yaml --tls --frontends-root ./frontends --out ./nginx.conf
   ```
-- Built-in loopback `/internal/config-proxy/<service>/<tag>/<path>` rewrites Spring Cloud Config `propertySources` (`xxl.job.admin.addresses` + Nacos metadata) and caches executor `accessToken` secrets strictly server-side (plus `/proc/<pid>/fd` dynamic port discovery fallback).
-- Built-in `LaneMonitor` background daemon syncs container status (exit/OOM alerts), warns on expiring TTLs, reaps expired lanes, and emits cooldown-deduplicated low-memory alerts.
+- Built-in internal `/internal/config-proxy/<service>/<tag>/<path>` and `/internal/routes` + `/api/v1/routes` endpoints power zero-Nacos dynamic Spring routing via `LaneServiceRouter`, rewrite Spring Cloud Config `propertySources` (`xxl.job.admin.addresses` + Nacos metadata), and restrict internal trust to loopback or explicit `security.trusted_internal_cidrs`.
+- Built-in `LaneMonitor` background daemon syncs container status (exit/OOM alerts), warns on expiring TTLs, reaps expired lanes and merged branches (`cluster.auto_teardown_merged`), and emits cooldown-deduplicated low-memory alerts.
+- Production systemd unit & multi-node deployment manual: see [`deploy/lanebox.service`](./deploy/lanebox.service) and [`docs/PRODUCTION.md`](./docs/PRODUCTION.md).
 
-## Roadmap
+## Roadmap & Changelog
 
 - **M0–M4 (`v0.1.0` Done)**: Clean-room foundation, declarative config, Raycast dashboard, 3-tab Shadow DOM overlay, Spring Boot 3 starter & 3-minute demo, Edge Nginx/TLS generators, container image, and automated GHCR releases.
-- **M5 (`v0.2.0` Done)**: Full end-to-end `DeployWorker` (Git worktree sync -> Maven/pnpm incremental build -> memory-aware scheduler -> `docker run` + health wait), lane/service teardown, live local/SSH host RAM probing, `LaneMonitor` background health & TTL reaper daemon, `/internal/config-proxy/` + XXL `accessToken` caching + PID port discovery, Dashboard `+ Deploy` / `Teardown` / `Tokens` UI, and 15-tool MCP + `lanectl` parity.
-- **v0.3+ (Next)**: Pluggable Go/Python builders, Kafka message replay workbench, and Kubernetes Deployment runtime driver.
+- **M5 (`v0.2.0` Done)**: Full end-to-end `DeployWorker`, teardown, live local/SSH host RAM probing, `LaneMonitor` daemon, `/internal/config-proxy/` + XXL `accessToken` caching + PID port discovery, Dashboard `+ Deploy` / `Teardown` / `Tokens` UI, and MCP + `lanectl` parity.
+- **M6 (`v0.3.0` Done)**: Multi-node SSH `scp` artifact sync & teardown pruning, `network_mode: bridge|host` + `container_port`/`docker_image`/`env`, `builder: custom_shell`, `lanebox init`, `auto_teardown_merged` + `behind_base_commits`, trace-correlated `smoke --verify-service`, zero-Nacos dynamic Spring routing (`LaneServiceRouter` + JUnit 5 tests), Edge Nginx `--frontends-root`, **16 MCP tools** (`lane_routes`), systemd service unit, and production guide. See [`CHANGELOG.md`](./CHANGELOG.md).
+- **Future**: Native Go / Python framework starters and Kubernetes Deployment runtime driver.
 
 ## License
 

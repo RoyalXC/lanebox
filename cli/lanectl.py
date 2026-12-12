@@ -137,15 +137,27 @@ def _detect_local_git_plan(repo_dir: Path, custom_tag: str | None) -> dict:
     dirty = bool(subprocess.run(["git", "-C", str(repo_dir), "status", "--porcelain"], capture_output=True, text=True).stdout.strip())
     sql_re = re.compile(r"(\.sql$|/db/migration/|liquibase|flyway)", re.IGNORECASE)
     sql_hits: set[str] = set()
+    behind_commits = 0
     for base_cand in ("origin/main", "main", "origin/master", "master"):
         if subprocess.run(["git", "-C", str(repo_dir), "rev-parse", "--verify", "--quiet", base_cand], capture_output=True).returncode == 0:
             diff_out = subprocess.run(["git", "-C", str(repo_dir), "diff", "--name-only", f"{base_cand}...HEAD"], capture_output=True, text=True).stdout
             for ln in diff_out.splitlines():
                 if ln.strip() and sql_re.search(ln.strip()):
                     sql_hits.add(ln.strip())
+            bh_out = subprocess.run(["git", "-C", str(repo_dir), "rev-list", "--count", f"HEAD..{base_cand}"], capture_output=True, text=True).stdout.strip()
+            if bh_out.isdigit():
+                behind_commits = int(bh_out)
             break
     tag = normalize_tag(custom_tag or branch or sha or "lane")
-    return {"repo": str(repo_dir), "branch": branch or "(detached)", "sha": sha, "dirty": dirty, "tag": tag, "sql_changes": sorted(sql_hits)}
+    return {
+        "repo": str(repo_dir),
+        "branch": branch or "(detached)",
+        "sha": sha,
+        "dirty": dirty,
+        "tag": tag,
+        "behind_base_commits": behind_commits,
+        "sql_changes": sorted(sql_hits),
+    }
 
 
 def cmd_plan(args: argparse.Namespace) -> int:
@@ -154,7 +166,10 @@ def cmd_plan(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(info, ensure_ascii=False, indent=2))
     else:
-        print(f"repo={info['repo']} | branch={info['branch']} ({info['sha']}) | tag={info['tag']} | dirty={info['dirty']}")
+        print(
+            f"repo={info['repo']} | branch={info['branch']} ({info['sha']}) | "
+            f"tag={info['tag']} | behind={info['behind_base_commits']} | dirty={info['dirty']}"
+        )
         if info["sql_changes"]:
             print(f"SQL/migration changes detected: {', '.join(info['sql_changes'])}")
     return 0
@@ -239,12 +254,18 @@ def cmd_smoke(args: argparse.Namespace) -> int:
         payload["headers"] = hdrs
     if args.body is not None:
         payload["body"] = args.body
+    if getattr(args, "verify_service", None):
+        payload["verify_service"] = args.verify_service
     data = api_call(url, token, "POST", "/api/v1/smoke", body=payload, timeout=max(20, int(args.timeout or 15) + 10))
     ok = bool(data.get("ok"))
+    lv = data.get("log_verification") or {}
     if args.json:
         print(json.dumps(data, ensure_ascii=False, indent=2))
     else:
-        print(f"SMOKE {'PASS' if ok else 'FAIL'} | {data.get('method')} {data.get('url')} | http={data.get('http_status')} | {data.get('latency_ms')}ms")
+        extra = ""
+        if lv:
+            extra = f" | log_trace={lv.get('matched')} ({lv.get('service')})"
+        print(f"SMOKE {'PASS' if ok else 'FAIL'} | {data.get('method')} {data.get('url')} | http={data.get('http_status')} | {data.get('latency_ms')}ms{extra}")
     return 0 if ok else 1
 
 
@@ -456,6 +477,21 @@ def cmd_tokens(args: argparse.Namespace) -> int:
     raise CliError(f"Unsupported tokens action: {args.action}", exit_code=2)
 
 
+def cmd_routes(args: argparse.Namespace) -> int:
+    url, token = get_conn(args.url)
+    data = api_call(url, token, "GET", "/api/v1/routes")
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+    else:
+        routes = data.get("routes") or {}
+        if not routes:
+            print("No dynamic lane routes active.")
+        for svc, mapping in sorted(routes.items()):
+            for tag, target in sorted((mapping or {}).items()):
+                print(f"  - {svc} [{tag}] -> {target}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="lanectl", description="LaneBox CLI client")
     parser.add_argument("--url", help="Override LANEBOX_URL")
@@ -529,6 +565,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_smk.add_argument("--method", default="GET", choices=["GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS"])
     p_smk.add_argument("--header", action="append")
     p_smk.add_argument("--body")
+    p_smk.add_argument("--verify-service", help="Correlate response trace_id in container logs for this service")
     p_smk.add_argument("--timeout", type=float, default=15.0)
     p_smk.add_argument("--json", action="store_true")
     p_smk.set_defaults(func=cmd_smoke)
@@ -602,6 +639,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_tk.add_argument("--token-id")
     p_tk.add_argument("--json", action="store_true")
     p_tk.set_defaults(func=cmd_tokens)
+
+    p_rt = sub.add_parser("routes", help="Inspect dynamic service-to-lane route snapshot")
+    p_rt.add_argument("--json", action="store_true")
+    p_rt.set_defaults(func=cmd_routes)
 
     return parser
 
