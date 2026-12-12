@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -111,6 +112,25 @@ def cmd_lanes(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_jobs(args: argparse.Namespace) -> int:
+    url, token = get_conn(args.url)
+    params = {}
+    if args.status:
+        params["status"] = args.status
+    if args.service:
+        params["service"] = args.service
+    if args.tag:
+        params["tag"] = normalize_tag(args.tag)
+    q = ("?" + urllib.parse.urlencode(params)) if params else ""
+    data = api_call(url, token, "GET", f"/api/v1/jobs{q}")
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+    else:
+        for j in data.get("jobs") or []:
+            print(f"  - {j.get('job_id')} | {j.get('kind')} {j.get('service')} [{j.get('tag')}] | {j.get('status')}")
+    return 0
+
+
 def _detect_local_git_plan(repo_dir: Path, custom_tag: str | None) -> dict:
     branch = subprocess.run(["git", "-C", str(repo_dir), "branch", "--show-current"], capture_output=True, text=True).stdout.strip()
     sha = subprocess.run(["git", "-C", str(repo_dir), "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
@@ -154,6 +174,52 @@ def cmd_renew(args: argparse.Namespace) -> int:
     return 0
 
 
+def _sleep_wake(args: argparse.Namespace, action: str) -> int:
+    url, token = get_conn(args.url)
+    tag = normalize_tag(args.tag)
+    if args.service:
+        path = f"/api/v1/services/{urllib.parse.quote(args.service)}/{urllib.parse.quote(tag)}/{action}"
+    else:
+        path = f"/api/v1/lanes/{urllib.parse.quote(tag)}/{action}"
+    body: dict[str, object] = {"force": bool(getattr(args, "force", False))} if action == "wake" else {}
+    data = api_call(url, token, "POST", path, body=body, timeout=60)
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+    else:
+        print(f"{action.upper()} tag={tag}" + (f" service={args.service}" if args.service else ""))
+    return 0 if data.get("ok", True) else 1
+
+
+def cmd_logs(args: argparse.Namespace) -> int:
+    url, token = get_conn(args.url)
+    tag = normalize_tag(args.tag)
+    params: dict[str, object] = {"lines": int(args.lines or 120)}
+    if args.level:
+        params["level"] = args.level
+    if args.q:
+        params["q"] = args.q
+    qstr = urllib.parse.urlencode(params)
+    data = api_call(url, token, "GET", f"/api/v1/logs/{urllib.parse.quote(args.service)}/{urllib.parse.quote(tag)}?{qstr}")
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+    else:
+        print(data.get("logs") or "")
+    return 0
+
+
+def cmd_logs_summary(args: argparse.Namespace) -> int:
+    url, token = get_conn(args.url)
+    tag = normalize_tag(args.tag)
+    data = api_call(url, token, "GET", f"/api/v1/logs/{urllib.parse.quote(args.service)}/{urllib.parse.quote(tag)}/summary")
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+    else:
+        print(f"{data.get('container')} | ERROR={data.get('error_count', 0)} | WARN={data.get('warn_count', 0)}")
+        for item in data.get("top_errors") or []:
+            print(f"  x{item.get('count')}: {item.get('signature')}")
+    return 0
+
+
 def cmd_smoke(args: argparse.Namespace) -> int:
     url, token = get_conn(args.url)
     tag = normalize_tag(args.tag)
@@ -182,6 +248,100 @@ def cmd_smoke(args: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
+def cmd_xxl_list(args: argparse.Namespace) -> int:
+    url, token = get_conn(args.url)
+    tag = normalize_tag(args.tag)
+    q = f"?q={urllib.parse.quote(args.q)}" if args.q else ""
+    data = api_call(url, token, "GET", f"/api/v1/xxl/{urllib.parse.quote(args.service)}/{urllib.parse.quote(tag)}/handlers{q}")
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+    else:
+        ex = data.get("executor") or {}
+        print(f"Executor online={ex.get('online')} host={ex.get('host')}:{ex.get('port')}")
+        for h in data.get("handlers") or []:
+            print(f"  - {h.get('handler')} ({h.get('simple_class')}.{h.get('method')})")
+    return 0
+
+
+def cmd_xxl_trigger(args: argparse.Namespace) -> int:
+    url, token = get_conn(args.url)
+    tag = normalize_tag(args.tag)
+    data = api_call(
+        url,
+        token,
+        "POST",
+        f"/api/v1/xxl/{urllib.parse.quote(args.service)}/{urllib.parse.quote(tag)}/trigger",
+        body={
+            "handler": args.handler,
+            "params": args.param or "",
+            "block_strategy": args.block_strategy,
+            "timeout": int(args.job_timeout or 0),
+        },
+    )
+    run = data.get("run") or {}
+    if not args.wait:
+        if args.json:
+            print(json.dumps(data, ensure_ascii=False, indent=2))
+        else:
+            print(f"Triggered run_id={run.get('run_id')} handler={run.get('handler')}")
+        return 0
+
+    from_line = 1
+    deadline = time.monotonic() + float(args.timeout or 120.0)
+    last: dict = {}
+    while True:
+        last = api_call(
+            url,
+            token,
+            "GET",
+            f"/api/v1/xxl/{urllib.parse.quote(args.service)}/{urllib.parse.quote(tag)}/runs/{int(run['run_id'])}/log?from_line={from_line}",
+        )
+        chunk = str(last.get("log_content") or "")
+        if chunk and not args.json:
+            print(chunk)
+        from_line = max(from_line, int(last.get("next_from_line") or from_line))
+        st = ((last.get("run") or {}).get("status") or "").lower()
+        if last.get("is_end") or st in ("succeeded", "failed", "timeout", "killed"):
+            if args.json:
+                print(json.dumps(last, ensure_ascii=False, indent=2))
+            return 0 if st == "succeeded" else (4 if st == "killed" else 3)
+        if time.monotonic() >= deadline:
+            raise CliError("Timeout waiting for XXL-JOB completion", exit_code=5)
+        time.sleep(1.0)
+
+
+def cmd_xxl_log(args: argparse.Namespace) -> int:
+    url, token = get_conn(args.url)
+    tag = normalize_tag(args.tag)
+    data = api_call(
+        url,
+        token,
+        "GET",
+        f"/api/v1/xxl/{urllib.parse.quote(args.service)}/{urllib.parse.quote(tag)}/runs/{int(args.run_id)}/log?from_line={int(args.from_line or 1)}",
+    )
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+    else:
+        print(data.get("log_content") or "")
+    return 0
+
+
+def cmd_xxl_kill(args: argparse.Namespace) -> int:
+    url, token = get_conn(args.url)
+    tag = normalize_tag(args.tag)
+    body: dict[str, object] = {}
+    if args.handler:
+        body["handler"] = args.handler
+    if args.run_id:
+        body["run_id"] = int(args.run_id)
+    data = api_call(url, token, "POST", f"/api/v1/xxl/{urllib.parse.quote(args.service)}/{urllib.parse.quote(tag)}/kill", body=body)
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+    else:
+        print(f"Killed job_id={data.get('job_id')} handler={data.get('handler')}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="lanectl", description="LaneBox CLI client")
     parser.add_argument("--url", help="Override LANEBOX_URL")
@@ -201,6 +361,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_l.add_argument("--json", action="store_true")
     p_l.set_defaults(func=cmd_lanes)
 
+    p_j = sub.add_parser("jobs", help="List deployment jobs")
+    p_j.add_argument("--status")
+    p_j.add_argument("--service")
+    p_j.add_argument("--tag")
+    p_j.add_argument("--json", action="store_true")
+    p_j.set_defaults(func=cmd_jobs)
+
     p_p = sub.add_parser("plan", help="Inspect local Git repo branch and SQL diffs")
     p_p.add_argument("--repo", default=".")
     p_p.add_argument("--tag")
@@ -214,6 +381,34 @@ def build_parser() -> argparse.ArgumentParser:
     p_r.add_argument("--json", action="store_true")
     p_r.set_defaults(func=cmd_renew)
 
+    p_slp = sub.add_parser("sleep", help="Sleep a service or whole lane to free memory")
+    p_slp.add_argument("--tag", required=True)
+    p_slp.add_argument("--service")
+    p_slp.add_argument("--json", action="store_true")
+    p_slp.set_defaults(func=lambda a: _sleep_wake(a, "sleep"))
+
+    p_wk = sub.add_parser("wake", help="Wake a sleeping service or whole lane")
+    p_wk.add_argument("--tag", required=True)
+    p_wk.add_argument("--service")
+    p_wk.add_argument("--force", action="store_true")
+    p_wk.add_argument("--json", action="store_true")
+    p_wk.set_defaults(func=lambda a: _sleep_wake(a, "wake"))
+
+    p_lg = sub.add_parser("logs", help="Fetch filtered container logs")
+    p_lg.add_argument("--service", required=True)
+    p_lg.add_argument("--tag", required=True)
+    p_lg.add_argument("--level", choices=["ERROR", "WARN"])
+    p_lg.add_argument("--q")
+    p_lg.add_argument("--lines", type=int, default=120)
+    p_lg.add_argument("--json", action="store_true")
+    p_lg.set_defaults(func=cmd_logs)
+
+    p_lgs = sub.add_parser("logs-summary", help="Aggregate ERROR/WARN counts and Top error signatures")
+    p_lgs.add_argument("--service", required=True)
+    p_lgs.add_argument("--tag", required=True)
+    p_lgs.add_argument("--json", action="store_true")
+    p_lgs.set_defaults(func=cmd_logs_summary)
+
     p_smk = sub.add_parser("smoke", help="Probe lane ingress URL")
     p_smk.add_argument("--tag", required=True)
     p_smk.add_argument("--path", required=True)
@@ -223,6 +418,41 @@ def build_parser() -> argparse.ArgumentParser:
     p_smk.add_argument("--timeout", type=float, default=15.0)
     p_smk.add_argument("--json", action="store_true")
     p_smk.set_defaults(func=cmd_smoke)
+
+    p_xl = sub.add_parser("xxl-list", help="List @XxlJob handlers and executor status")
+    p_xl.add_argument("--service", required=True)
+    p_xl.add_argument("--tag", required=True)
+    p_xl.add_argument("--q")
+    p_xl.add_argument("--json", action="store_true")
+    p_xl.set_defaults(func=cmd_xxl_list)
+
+    p_xt = sub.add_parser("xxl-trigger", help="Directly trigger a @XxlJob handler on a lane container")
+    p_xt.add_argument("--service", required=True)
+    p_xt.add_argument("--tag", required=True)
+    p_xt.add_argument("--handler", required=True)
+    p_xt.add_argument("--param", default="")
+    p_xt.add_argument("--block-strategy", default="SERIAL_EXECUTION", choices=["SERIAL_EXECUTION", "DISCARD_LATER", "COVER_EARLY"])
+    p_xt.add_argument("--job-timeout", type=int, default=0)
+    p_xt.add_argument("--wait", action="store_true")
+    p_xt.add_argument("--timeout", type=float, default=120.0)
+    p_xt.add_argument("--json", action="store_true")
+    p_xt.set_defaults(func=cmd_xxl_trigger)
+
+    p_xlg = sub.add_parser("xxl-log", help="Fetch XXL-JOB run log")
+    p_xlg.add_argument("--service", required=True)
+    p_xlg.add_argument("--tag", required=True)
+    p_xlg.add_argument("--run-id", type=int, required=True)
+    p_xlg.add_argument("--from-line", type=int, default=1)
+    p_xlg.add_argument("--json", action="store_true")
+    p_xlg.set_defaults(func=cmd_xxl_log)
+
+    p_xk = sub.add_parser("xxl-kill", help="Kill running XXL-JOB handler")
+    p_xk.add_argument("--service", required=True)
+    p_xk.add_argument("--tag", required=True)
+    p_xk.add_argument("--handler")
+    p_xk.add_argument("--run-id", type=int)
+    p_xk.add_argument("--json", action="store_true")
+    p_xk.set_defaults(func=cmd_xxl_kill)
 
     return parser
 

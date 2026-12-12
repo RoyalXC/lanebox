@@ -100,6 +100,20 @@
       card.appendChild(el("div", "lane-meta", "Earliest TTL: " + (ln.earliest_expires_at || "-")));
 
       var actions = el("div", "lane-actions");
+      var sleepBtn = el("button", "btn", ln.sleeping_count > 0 && ln.running_count === 0 ? "Wake All" : "Sleep All");
+      sleepBtn.type = "button";
+      sleepBtn.addEventListener("click", function () {
+        var act = ln.sleeping_count > 0 && ln.running_count === 0 ? "wake" : "sleep";
+        apiFetch("/api/v1/lanes/" + encodeURIComponent(ln.tag) + "/" + act, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({})
+        })
+          .then(loadAll)
+          .catch(function (err) {
+            showBanner(act + " failed: " + err.message);
+          });
+      });
       var renewBtn = el("button", "btn", "Renew +3d");
       renewBtn.type = "button";
       renewBtn.addEventListener("click", function () {
@@ -113,6 +127,7 @@
             showBanner("Renew failed: " + err.message);
           });
       });
+      actions.appendChild(sleepBtn);
       actions.appendChild(renewBtn);
       card.appendChild(actions);
       grid.appendChild(card);
@@ -143,6 +158,34 @@
       tr.appendChild(el("td", "", b.jvm_xmx || (xmxDefaults && xmxDefaults[b.service]) || "1024m"));
       tr.appendChild(el("td", "", (b.branch || "-") + " (" + (b.commit || "-") + ")"));
       tr.appendChild(el("td", "", b.expires_at || "-"));
+      tbody.appendChild(tr);
+    });
+  }
+
+  function renderJobs(jobs) {
+    var tbody = document.getElementById("jobs-tbody");
+    var countEl = document.getElementById("jobs-count");
+    if (countEl) countEl.textContent = String(jobs.length);
+    if (!tbody) return;
+    tbody.textContent = "";
+    if (!jobs.length) {
+      var emptyTr = document.createElement("tr");
+      var emptyTd = el("td", "lane-meta", "No deployment jobs yet.");
+      emptyTd.colSpan = 6;
+      emptyTr.appendChild(emptyTd);
+      tbody.appendChild(emptyTr);
+      return;
+    }
+    jobs.forEach(function (j) {
+      var tr = document.createElement("tr");
+      var idTd = document.createElement("td");
+      idTd.appendChild(el("code", "", j.job_id || "-"));
+      tr.appendChild(idTd);
+      tr.appendChild(el("td", "", (j.kind || "-") + " " + (j.service || "-")));
+      tr.appendChild(el("td", "", (j.tag || "-") + " / " + (j.branch || "-")));
+      tr.appendChild(el("td", "", (j.status || "-") + (j.stage ? " (" + j.stage + ")" : "")));
+      tr.appendChild(el("td", "", j.operator || "-"));
+      tr.appendChild(el("td", "", j.updated_at || "-"));
       tbody.appendChild(tr);
     });
   }
@@ -181,15 +224,21 @@
       return;
     }
 
-    Promise.all([apiFetch("/api/v1/status"), apiFetch("/api/v1/audit?limit=25")])
+    Promise.all([
+      apiFetch("/api/v1/status"),
+      apiFetch("/api/v1/jobs"),
+      apiFetch("/api/v1/audit?limit=25")
+    ])
       .then(function (res) {
         var st = res[0];
-        var aud = res[1];
+        var jres = res[1];
+        var aud = res[2];
         var opPill = document.getElementById("operator-pill");
         if (opPill) opPill.textContent = st.operator || "authenticated";
         renderOverview(st);
         renderLanes(st.lanes || []);
         renderBackends(st.backend || [], st.service_default_xmx || {});
+        renderJobs((jres && jres.jobs) || []);
         renderAudit((aud && aud.items) || []);
       })
       .catch(function (err) {

@@ -9,6 +9,12 @@ import sys
 from .api.server import LaneBoxContext, create_http_server
 from .auth.local_token import LocalTokenAuthProvider
 from .config import load_config
+from .core.deploy_pipeline import DeployPipeline
+from .core.runtime_driver import DockerRuntimeDriver
+from .core.scheduler import NodeScheduler
+from .core.xxl_coordinator import XxlJobCoordinator
+from .plugins.mq.rocketmq import RocketMqWorkbenchPlugin
+from .plugins.notifiers.webhook import WebhookNotifier
 from .store.instances_repo import InstancesRepo
 from .store.sqlite_store import SQLiteStore
 
@@ -19,7 +25,25 @@ def build_context(config_path: Path, data_dir: Path) -> LaneBoxContext:
     instances = InstancesRepo(data_dir / "instances.json")
     auth = LocalTokenAuthProvider(store, admin_token_env=cfg.security.admin_token_env)
     web_dir = Path(__file__).resolve().parent / "web"
-    return LaneBoxContext(cfg=cfg, store=store, instances=instances, auth=auth, web_dir=web_dir)
+    dash_url = f"https://deploy.{cfg.project.base_domain}"
+    notifiers = [WebhookNotifier(p, store, dashboard_url=dash_url) for p in cfg.notifications.providers]
+    runtime = DockerRuntimeDriver(cfg, instances, store)
+    scheduler = NodeScheduler(cfg)
+    pipeline = DeployPipeline(cfg, store, notifiers=notifiers)
+    xxl = XxlJobCoordinator(cfg, store, instances)
+    mq_plugin = RocketMqWorkbenchPlugin(cfg)
+    return LaneBoxContext(
+        cfg=cfg,
+        store=store,
+        instances=instances,
+        auth=auth,
+        web_dir=web_dir,
+        runtime=runtime,
+        scheduler=scheduler,
+        pipeline=pipeline,
+        xxl=xxl,
+        mq_plugin=mq_plugin,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:

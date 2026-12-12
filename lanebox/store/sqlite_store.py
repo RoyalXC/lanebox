@@ -337,3 +337,183 @@ class SQLiteStore:
             finally:
                 conn.close()
         return [dict(r) for r in rows]
+
+    def delete_xxl_executor(self, service: str, tag: str) -> int:
+        with self._lock:
+            conn = self._connect()
+            try:
+                cur = conn.execute("DELETE FROM xxl_executors WHERE service = ? AND tag = ?", (service, tag))
+                conn.commit()
+                return int(cur.rowcount or 0)
+            finally:
+                conn.close()
+
+    def update_xxl_job_run(
+        self,
+        run_id: int,
+        *,
+        status: str | None = None,
+        handle_code: int | None = None,
+        handle_msg: str | None = None,
+        finished_at: str | None = None,
+    ) -> dict[str, Any] | None:
+        sets: list[str] = []
+        vals: list[Any] = []
+        if status is not None:
+            sets.append("status = ?")
+            vals.append(status)
+        if handle_code is not None:
+            sets.append("handle_code = ?")
+            vals.append(int(handle_code))
+        if handle_msg is not None:
+            sets.append("handle_msg = ?")
+            vals.append(handle_msg[:500])
+        if finished_at is not None:
+            sets.append("finished_at = ?")
+            vals.append(finished_at)
+        if not sets:
+            return None
+        vals.append(int(run_id))
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(f"UPDATE xxl_job_runs SET {', '.join(sets)} WHERE run_id = ?", tuple(vals))
+                conn.commit()
+                row = conn.execute("SELECT * FROM xxl_job_runs WHERE run_id = ?", (int(run_id),)).fetchone()
+            finally:
+                conn.close()
+        return dict(row) if row else None
+
+    def update_xxl_job_run_by_log_id(
+        self,
+        log_id: int,
+        *,
+        status: str,
+        handle_code: int = 200,
+        handle_msg: str = "",
+        finished_at: str = "",
+    ) -> dict[str, Any] | None:
+        fin = finished_at or now_iso()
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute("SELECT run_id FROM xxl_job_runs WHERE log_id = ? ORDER BY run_id DESC LIMIT 1", (int(log_id),)).fetchone()
+                if not row:
+                    return None
+                rid = int(row["run_id"])
+                conn.execute(
+                    "UPDATE xxl_job_runs SET status = ?, handle_code = ?, handle_msg = ?, finished_at = ? WHERE run_id = ?",
+                    (status, int(handle_code), handle_msg[:500], fin, rid),
+                )
+                conn.commit()
+                updated = conn.execute("SELECT * FROM xxl_job_runs WHERE run_id = ?", (rid,)).fetchone()
+            finally:
+                conn.close()
+        return dict(updated) if updated else None
+
+    def mark_latest_running_xxl_run_killed(
+        self,
+        service: str,
+        tag: str,
+        handler: str,
+        msg: str = "killed",
+    ) -> dict[str, Any] | None:
+        fin = now_iso()
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT run_id FROM xxl_job_runs WHERE service = ? AND tag = ? AND handler = ? AND status = 'running' ORDER BY run_id DESC LIMIT 1",
+                    (service, tag, handler),
+                ).fetchone()
+                if not row:
+                    return None
+                rid = int(row["run_id"])
+                conn.execute(
+                    "UPDATE xxl_job_runs SET status = 'killed', handle_code = 500, handle_msg = ?, finished_at = ? WHERE run_id = ?",
+                    (msg[:500], fin, rid),
+                )
+                conn.commit()
+                updated = conn.execute("SELECT * FROM xxl_job_runs WHERE run_id = ?", (rid,)).fetchone()
+            finally:
+                conn.close()
+        return dict(updated) if updated else None
+
+    def upsert_job(
+        self,
+        job_id: str,
+        *,
+        kind: str = "",
+        service: str = "",
+        branch: str = "",
+        tag: str = "",
+        node_id: str = "",
+        operator: str = "",
+        status: str = "queued",
+        stage: str = "",
+        commit_sha: str = "",
+        failure_summary: str = "",
+    ) -> dict[str, Any]:
+        ts = now_iso()
+        with self._lock:
+            conn = self._connect()
+            try:
+                existing = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+                if existing is None:
+                    conn.execute(
+                        """
+                        INSERT INTO jobs (job_id, kind, service, branch, tag, node_id, operator, status, stage, commit_sha, failure_summary, created_at, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (job_id, kind, service, branch, tag, node_id, operator, status, stage, commit_sha, failure_summary[:500], ts, ts),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE jobs
+                        SET status = ?, stage = COALESCE(NULLIF(?, ''), stage),
+                            commit_sha = COALESCE(NULLIF(?, ''), commit_sha),
+                            failure_summary = COALESCE(NULLIF(?, ''), failure_summary),
+                            updated_at = ?
+                        WHERE job_id = ?
+                        """,
+                        (status, stage, commit_sha, failure_summary[:500], ts, job_id),
+                    )
+                conn.commit()
+                row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            finally:
+                conn.close()
+        assert row is not None
+        return dict(row)
+
+    def get_job(self, job_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            finally:
+                conn.close()
+        return dict(row) if row else None
+
+    def list_jobs(self, *, status: str = "", service: str = "", tag: str = "", limit: int = 50) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        vals: list[Any] = []
+        if status:
+            clauses.append("status = ?")
+            vals.append(status)
+        if service:
+            clauses.append("service = ?")
+            vals.append(service)
+        if tag:
+            clauses.append("tag = ?")
+            vals.append(tag)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        lim = max(1, min(200, int(limit or 50)))
+        vals.append(lim)
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(f"SELECT * FROM jobs {where} ORDER BY created_at DESC LIMIT ?", tuple(vals)).fetchall()
+            finally:
+                conn.close()
+        return [dict(r) for r in rows]
