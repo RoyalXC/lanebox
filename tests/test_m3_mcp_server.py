@@ -52,6 +52,7 @@ class McpStdioServerTests(unittest.TestCase):
                     {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "lane_deploy", "arguments": {"service": "order-service", "branch": "feat/mcp-queued", "tag": "feat-mcp-q"}}},
                     {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "lane_teardown", "arguments": {"tag": "feat-mcp"}}},
                     {"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "lane_routes", "arguments": {}}},
+                    {"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "lane_plugins", "arguments": {}}},
                 ]
                 stdin_payload = "\n".join(json.dumps(m) for m in messages) + "\n"
                 env = {
@@ -78,13 +79,22 @@ class McpStdioServerTests(unittest.TestCase):
                 responses = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
                 by_id = {r["id"]: r for r in responses}
                 self.assertEqual(by_id[1]["result"]["serverInfo"]["name"], "lanebox-mcp")
-                self.assertEqual(by_id[1]["result"]["serverInfo"]["version"], "0.3.0")
+                self.assertEqual(by_id[1]["result"]["serverInfo"]["version"], "0.4.0")
                 tool_names = [t["name"] for t in by_id[2]["result"]["tools"]]
-                self.assertEqual(len(tool_names), 16)
-                for expected in ("lane_smoke", "lane_xxl_trigger", "lane_deploy", "lane_teardown", "lane_nodes", "lane_routes"):
+                self.assertEqual(len(tool_names), 18)
+                for expected in (
+                    "lane_smoke",
+                    "lane_xxl_trigger",
+                    "lane_deploy",
+                    "lane_teardown",
+                    "lane_nodes",
+                    "lane_routes",
+                    "lane_job_log",
+                    "lane_plugins",
+                ):
                     self.assertIn(expected, tool_names)
 
-                for req_id in (3, 4, 5, 6, 7, 8, 9, 10):
+                for req_id in (3, 4, 5, 6, 7, 8, 9, 10, 11):
                     self.assertFalse(by_id[req_id]["result"]["isError"], by_id[req_id])
 
                 mat = json.loads(by_id[4]["result"]["content"][0]["text"])

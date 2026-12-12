@@ -66,13 +66,13 @@ docker compose up --build -d
 
 ```bash
 docker build -t lanebox:local .
-# Or pull published release image: docker pull ghcr.io/royalxc/lanebox:v0.3.0
+# Or pull published release image: docker pull ghcr.io/royalxc/lanebox:v0.4.0
 
 docker run -d --name lanebox-control \
   -p 18099:18099 \
   -e LANEBOX_ADMIN_TOKEN="dev-admin-token" \
   -v lanebox-data:/var/lib/lanebox \
-  ghcr.io/royalxc/lanebox:v0.3.0
+  ghcr.io/royalxc/lanebox:v0.4.0
 ```
 
 ### Option C: Zero-Dependency Local Python & `lanectl` CLI
@@ -93,8 +93,10 @@ export LANEBOX_URL="http://127.0.0.1:18099"
 export LANEBOX_TOKEN="dev-admin-token"
 python3 cli/lanectl.py nodes --json
 python3 cli/lanectl.py routes --json
+python3 cli/lanectl.py plugins --json
 python3 cli/lanectl.py plan --repo . --json
 python3 cli/lanectl.py deploy --service order-service --branch feat/order-discount --wait --json
+python3 cli/lanectl.py job-log --job-id <job_id> --json
 python3 cli/lanectl.py smoke --tag feat-order-discount --path /api/orders/1001 --verify-service order-service --json
 python3 cli/lanectl.py xxl-trigger --service order-service --tag feat-order-discount --handler orderSyncDemoJob --wait --json
 python3 cli/lanectl.py tokens --action issue --operator alice --label ci
@@ -103,7 +105,7 @@ python3 cli/lanectl.py teardown --tag feat-order-discount
 
 ### Option D: Zero-Dependency Stdio MCP Server (Claude Code / Cursor / Codex / Antigravity)
 
-Configure your coding agent directly with Python stdlib (`mcp/server.py`, **16 tools** including `lane_deploy`, `lane_teardown`, `lane_nodes`, `lane_routes`, `lane_smoke`, `lane_logs_summary`, `lane_xxl_trigger`, `lane_sleep`, `lane_wake`, `lane_renew`) and [skills/lanebox-dev-loop/SKILL.md](./skills/lanebox-dev-loop/SKILL.md):
+Configure your coding agent directly with Python stdlib (`mcp/server.py`, **18 tools** including `lane_deploy`, `lane_job_log`, `lane_teardown`, `lane_nodes`, `lane_routes`, `lane_plugins`, `lane_smoke`, `lane_logs_summary`, `lane_xxl_trigger`, `lane_sleep`, `lane_wake`, `lane_renew`) and [skills/lanebox-dev-loop/SKILL.md](./skills/lanebox-dev-loop/SKILL.md):
 
 ```json
 {
@@ -120,22 +122,23 @@ Configure your coding agent directly with Python stdlib (`mcp/server.py`, **16 t
 }
 ```
 
-### Option E: Edge Proxy, Dynamic Routing & Production Operations
+### Option E: Edge Proxy, Enterprise Plugin Pack & Production Operations
 
-- Generate local dev Root CA + wildcard certs and render Edge Nginx with `X-Lane-Tag`, overlay injection, and optional deployed frontend static fallback (`--frontends-root`):
+- Generate local dev Root CA + wildcard certs and render Edge Nginx with `X-Lane-Tag`, overlay injection, optional frontend static fallback (`--frontends-root`), and custom script/include hooks (`--extra-head-script`, `--extra-include`):
   ```bash
   ./runtime/nginx/tls-ca.sh --domain lane.example.test --out-dir ./tls
   python3 runtime/nginx/render_nginx.py --config lanebox.example.yaml --tls --frontends-root ./frontends --out ./nginx.conf
   ```
-- Built-in internal `/internal/config-proxy/<service>/<tag>/<path>` and `/internal/routes` + `/api/v1/routes` endpoints power zero-Nacos dynamic Spring routing via `LaneServiceRouter`, rewrite Spring Cloud Config `propertySources` (`xxl.job.admin.addresses` + Nacos metadata), and restrict internal trust to loopback or explicit `security.trusted_internal_cidrs`.
-- Built-in `LaneMonitor` background daemon syncs container status (exit/OOM alerts), warns on expiring TTLs, reaps expired lanes and merged branches (`cluster.auto_teardown_merged`), and emits cooldown-deduplicated low-memory alerts.
+- Extend LaneBox cleanly without forking core via `plugins.modules`, `ForwardAuthProvider` (`forward_auth` / `hybrid`), ABI-guarded Java `maven_fast_patch`, `GitLabMergeDetector` / `GitHubMergeDetector`, persistent job logs & SSE streams, `artifact_gc`, Nacos soak checks, and RocketMQ HTTP/CLI bridge: see [`docs/PLUGINS.md`](./docs/PLUGINS.md).
+- Built-in `LaneMonitor` background daemon syncs container status (exit/OOM alerts), warns on expiring TTLs, reaps expired and merged lanes (with `merged_grace_minutes`), runs artifact disk GC, and emits cooldown-deduplicated low-memory alerts.
 - Production systemd unit & multi-node deployment manual: see [`deploy/lanebox.service`](./deploy/lanebox.service) and [`docs/PRODUCTION.md`](./docs/PRODUCTION.md).
 
 ## Roadmap & Changelog
 
 - **M0–M4 (`v0.1.0` Done)**: Clean-room foundation, declarative config, Raycast dashboard, 3-tab Shadow DOM overlay, Spring Boot 3 starter & 3-minute demo, Edge Nginx/TLS generators, container image, and automated GHCR releases.
-- **M5 (`v0.2.0` Done)**: Full end-to-end `DeployWorker`, teardown, live local/SSH host RAM probing, `LaneMonitor` daemon, `/internal/config-proxy/` + XXL `accessToken` caching + PID port discovery, Dashboard `+ Deploy` / `Teardown` / `Tokens` UI, and MCP + `lanectl` parity.
-- **M6 (`v0.3.0` Done)**: Multi-node SSH `scp` artifact sync & teardown pruning, `network_mode: bridge|host` + `container_port`/`docker_image`/`env`, `builder: custom_shell`, `lanebox init`, `auto_teardown_merged` + `behind_base_commits`, trace-correlated `smoke --verify-service`, zero-Nacos dynamic Spring routing (`LaneServiceRouter` + JUnit 5 tests), Edge Nginx `--frontends-root`, **16 MCP tools** (`lane_routes`), systemd service unit, and production guide. See [`CHANGELOG.md`](./CHANGELOG.md).
+- **M5 (`v0.2.0` Done)**: Full end-to-end `DeployWorker`, teardown, live local/SSH host RAM probing, `LaneMonitor` daemon, `/internal/config-proxy/` + XXL `accessToken` caching + PID port discovery, Dashboard UI, and MCP + `lanectl` parity.
+- **M6 (`v0.3.0` Done)**: Multi-node SSH `scp` artifact sync, `network_mode: bridge|host`, `builder: custom_shell`, `lanebox init`, `auto_teardown_merged`, trace-correlated `smoke --verify-service`, zero-Nacos dynamic Spring routing (`LaneServiceRouter` + JUnit 5 tests), Edge Nginx `--frontends-root`, systemd unit, and production guide.
+- **M7 (`v0.4.0` Done)**: Enterprise Pluggable Architecture (`PluginRegistry` + `plugins.modules` + `/api/v1/ext/<plugin>/*`), `ForwardAuthProvider`, ABI-guarded Java `maven_fast_patch`, persistent job logs + SSE streams, disk quota `artifact_gc`, `GitLabMergeDetector` / `GitHubMergeDetector` + `merged_grace_minutes`, `--dns`/`--add-host`/volume & `ContainerHook`, Nacos soak checks, RocketMQ bridge, Nginx extension injection, **18 MCP tools**, and [`docs/PLUGINS.md`](./docs/PLUGINS.md). See [`CHANGELOG.md`](./CHANGELOG.md).
 - **Future**: Native Go / Python framework starters and Kubernetes Deployment runtime driver.
 
 ## License

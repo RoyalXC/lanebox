@@ -28,7 +28,7 @@ LaneBox 允许团队在不侵入共享 `test` K8s 集群和 CI 流水线的前�
 - **声明式配置 & 零三方运行时依赖**：控制面、CLI 与 Stdio MCP Server 均基于 Python 3.11+ 标准库（`http.server` + `sqlite3`），通过 `lanebox.yaml` 配置服务清单、分服务默认 `-Xmx`、插件与通知渠道。
 - **省内存泳道生命周期**：按泳道 Tag 聚合实例视图，支持 TTL 续期（`+N` 天）、SQL 变更风险识别，以及 `sleep` / `wake` 休眠唤醒容器。
 - **全链路泳道路由 + 零侵入诊断**：自带 Edge Nginx 模板、自签泛域名 TLS 脚手架与 [spring-lane-starter](./adapters/spring-lane-starter/README.md)，并内置 JVM `.class` 字节码扫描直连触发 `@XxlJob`。
-- **AI-Native 工程闭环**：内置支持 `--json` 的 `lanectl` CLI、16 工具零依赖 MCP Server 与通用 Agent Skill，打通 `plan -> deploy -> routes -> smoke --verify-service -> xxl -> logs -> sleep`。
+- **AI-Native 工程闭环**：内置支持 `--json` 的 `lanectl` CLI、18 工具零依赖 MCP Server 与通用 Agent Skill，打通 `plan -> deploy -> job-log -> routes -> smoke --verify-service -> xxl -> logs -> sleep`。
 
 ## 快速开始
 
@@ -50,13 +50,13 @@ docker compose up --build -d
 
 ```bash
 docker build -t lanebox:local .
-# 或直接拉取发布镜像：docker pull ghcr.io/royalxc/lanebox:v0.3.0
+# 或直接拉取发布镜像：docker pull ghcr.io/royalxc/lanebox:v0.4.0
 
 docker run -d --name lanebox-control \
   -p 18099:18099 \
   -e LANEBOX_ADMIN_TOKEN="dev-admin-token" \
   -v lanebox-data:/var/lib/lanebox \
-  ghcr.io/royalxc/lanebox:v0.3.0
+  ghcr.io/royalxc/lanebox:v0.4.0
 ```
 
 ### 方式三：零依赖本地 Python 启动 & `lanectl` CLI
@@ -75,8 +75,10 @@ export LANEBOX_URL="http://127.0.0.1:18099"
 export LANEBOX_TOKEN="dev-admin-token"
 python3 cli/lanectl.py nodes --json
 python3 cli/lanectl.py routes --json
+python3 cli/lanectl.py plugins --json
 python3 cli/lanectl.py plan --repo . --json
 python3 cli/lanectl.py deploy --service order-service --branch feat/order-discount --wait --json
+python3 cli/lanectl.py job-log --job-id <job_id> --json
 python3 cli/lanectl.py smoke --tag feat-order-discount --path /api/orders/1001 --verify-service order-service --json
 python3 cli/lanectl.py xxl-trigger --service order-service --tag feat-order-discount --handler orderSyncDemoJob --wait --json
 python3 cli/lanectl.py tokens --action issue --operator alice --label dev
@@ -85,7 +87,7 @@ python3 cli/lanectl.py teardown --tag feat-order-discount
 
 ### 方式四：零依赖 Stdio MCP Server（Claude Code / Cursor / Codex / Antigravity）
 
-将纯标准库 `mcp/server.py`（**16 个工具**，涵盖 `lane_deploy`、`lane_teardown`、`lane_nodes`、`lane_routes`、`lane_smoke`、`lane_logs_summary`、`lane_xxl_trigger`、`lane_sleep`、`lane_wake`、`lane_renew`）接入 Coding Agent，配合 [skills/lanebox-dev-loop/SKILL.md](./skills/lanebox-dev-loop/SKILL.md) 使用：
+将纯标准库 `mcp/server.py`（**18 个工具**，涵盖 `lane_deploy`、`lane_job_log`、`lane_teardown`、`lane_nodes`、`lane_routes`、`lane_plugins`、`lane_smoke`、`lane_logs_summary`、`lane_xxl_trigger`、`lane_sleep`、`lane_wake`、`lane_renew`）接入 Coding Agent，配合 [skills/lanebox-dev-loop/SKILL.md](./skills/lanebox-dev-loop/SKILL.md) 使用：
 
 ```json
 {
@@ -102,22 +104,23 @@ python3 cli/lanectl.py teardown --tag feat-order-discount
 }
 ```
 
-### 方式五：Edge Nginx、动态路由与生产部署指南
+### 方式五：Edge Nginx、企业插件扩展包与生产部署指南
 
-- 生成局域网 Root CA 证书，并按 `lanebox.yaml` 与已部署前端静态目录渲染 Edge Nginx 配置（支持 `404` 自动回落基线网关）：
+- 生成局域网 Root CA 证书，并按 `lanebox.yaml` 与已部署前端静态目录渲染 Edge Nginx 配置（支持 `404` 自动回落基线网关及 `--extra-head-script` / `--extra-include` 扩展注入）：
   ```bash
   ./runtime/nginx/tls-ca.sh --domain lane.example.test --out-dir ./tls
   python3 runtime/nginx/render_nginx.py --config lanebox.example.yaml --tls --frontends-root ./frontends --out ./nginx.conf
   ```
-- 内置 `/internal/config-proxy/<service>/<tag>/<path>`、`/internal/routes` 与 `/api/v1/routes`：支持 `LaneServiceRouter` 零 Nacos 动态拉取服务路由、透明改写 Spring Cloud Config `propertySources`，并仅信任回环或显式配置的 `security.trusted_internal_cidrs`。
-- 内置 `LaneMonitor` 后台巡检线程：同步容器存活/OOM 状态、推送 TTL 临期告警、自动回收过期泳道及已合并主干分支（`cluster.auto_teardown_merged`），并按冷却窗口推送低内存告警。
+- 通过 `plugins.modules`、`ForwardAuthProvider`（`forward_auth` / `hybrid`）、ABI 守卫 `maven_fast_patch`、`GitLabMergeDetector` / `GitHubMergeDetector`、持久化任务日志与 SSE 流、`artifact_gc`、Nacos soak 校验及 RocketMQ HTTP/CLI 桥接，实现企业零侵入扩展，详见 [`docs/PLUGINS.md`](./docs/PLUGINS.md)。
+- 内置 `LaneMonitor` 后台巡检线程：同步容器存活/OOM 状态、推送 TTL 临期告警、支持宽限期自动清理已合并分支（`merged_grace_minutes`）并自动执行产物配额 GC。
 - 生产级 systemd 服务单元与多机部署手册详见 [`deploy/lanebox.service`](./deploy/lanebox.service) 与 [`docs/PRODUCTION.md`](./docs/PRODUCTION.md)。
 
 ## 版本路线与变更日志
 
 - **M0–M4（`v0.1.0` 已完成）**：Clean-Room 立项、`lanebox.yaml`、SQLite 状态/审计/Token、Raycast 双主题看板、Shadow DOM 悬浮球、Spring Boot 3 Starter 与 3 分钟演示沙箱、Edge Nginx/TLS 脚手架与 GHCR 自动化发版。
 - **M5（`v0.2.0` 已完成）**：完整端到端 `DeployWorker`、泳道销毁、本地与 SSH 节点真实内存探活、`LaneMonitor` 后台巡检、`/internal/config-proxy/` + XXL `accessToken` 缓存与 PID 端口发现、看板 `+ Deploy` / `Teardown` / `Tokens` 界面与 MCP/CLI 齐平。
-- **M6（`v0.3.0` 已完成）**：多节点 SSH `scp` 产物分发与清理、`network_mode: bridge|host`、`custom_shell` 构建器、`lanebox init` 脚手架、`auto_teardown_merged` 与落后提交数检查、Trace 关联拨测（`smoke --verify-service`）、零 Nacos 动态路由（`LaneServiceRouter` + JUnit 5 测试）、前端静态兜底渲染、**16 工具 MCP（新增 `lane_routes`）**、systemd 单元与生产部署文档。详见 [`CHANGELOG.md`](./CHANGELOG.md)。
+- **M6（`v0.3.0` 已完成）**：多节点 SSH `scp` 产物分发与清理、`network_mode: bridge|host`、`custom_shell` 构建器、`lanebox init` 脚手架、`auto_teardown_merged`、Trace 关联拨测（`smoke --verify-service`）、零 Nacos 动态路由（`LaneServiceRouter` + JUnit 5 测试）、前端静态兜底渲染、systemd 单元与生产部署文档。
+- **M7（`v0.4.0` 已完成）**：企业可插拔扩展体系（`PluginRegistry` + `plugins.modules` + `/api/v1/ext/<plugin>/*`）、`ForwardAuthProvider`、Java ABI 守卫 `maven_fast_patch`、持久化构建日志与 SSE 实时流、产物配额 `artifact_gc`、GitLab/GitHub MR/PR 合并检测与宽限期、`--dns`/`--add-host`/卷挂载与 `ContainerHook`、Nacos soak 校验、RocketMQ 桥接、Nginx 扩展脚本注入、**18 工具 MCP** 与 [`docs/PLUGINS.md`](./docs/PLUGINS.md)。详见 [`CHANGELOG.md`](./CHANGELOG.md)。
 - **未来规划**：Go / Python 原生框架适配器、Kubernetes Deployment 运行时驱动。
 
 ## 开源协议

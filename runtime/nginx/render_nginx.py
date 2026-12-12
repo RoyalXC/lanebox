@@ -15,11 +15,29 @@ if str(REPO_ROOT) not in sys.path:
 from lanebox.config import LaneBoxConfig, load_config  # noqa: E402
 
 
+def _dedupe_strs(*lists: Any) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for seq in lists:
+        for raw in seq or ():
+            val = str(raw or "").strip()
+            if not val or val in seen:
+                continue
+            if any(ch.isspace() or ch in "'\"<>;\r\n" for ch in val):
+                raise ValueError(f"unsafe value in Nginx template parameter: {val!r}")
+            seen.add(val)
+            out.append(val)
+    return out
+
+
 def render_nginx_config(
     cfg: LaneBoxConfig,
     *,
     control_upstream: str = "http://127.0.0.1:18099",
     frontends_root: str = "/var/lib/lanebox/workspace/frontends",
+    extra_head_scripts: tuple[str, ...] | list[str] = (),
+    extra_body_scripts: tuple[str, ...] | list[str] = (),
+    extra_nginx_includes: tuple[str, ...] | list[str] = (),
     tls: bool = False,
     cert_path: str = "/etc/lanebox/tls/wildcard.crt",
     key_path: str = "/etc/lanebox/tls/wildcard.key",
@@ -33,18 +51,28 @@ def render_nginx_config(
     fe_root = str(frontends_root or "/var/lib/lanebox/workspace/frontends").rstrip("/") or "/var/lib/lanebox/workspace/frontends"
     inject_overlay = any(f.inject_overlay for f in cfg.frontend_services.values())
 
-    overlay_block = ""
-    static_overlay = ""
+    head_scripts = _dedupe_strs(cfg.plugins.extra_head_scripts, extra_head_scripts)
+    body_scripts = _dedupe_strs(cfg.plugins.extra_body_scripts, extra_body_scripts)
+    nginx_includes = _dedupe_strs(cfg.plugins.extra_nginx_includes, extra_nginx_includes)
+
+    body_tags = "".join(f'<script src="{s}" defer></script>' for s in body_scripts)
     if inject_overlay:
-        overlay_block = (
-            "      proxy_set_header Accept-Encoding \"\";\n"
-            "      sub_filter '</body>' '<script src=\"/__lanebox/assets/overlay/lane-overlay.js\"></script></body>';\n"
-            "      sub_filter_once on;\n"
-        )
-        static_overlay = (
-            "      sub_filter '</body>' '<script src=\"/__lanebox/assets/overlay/lane-overlay.js\"></script></body>';\n"
-            "      sub_filter_once on;\n"
-        )
+        body_tags = '<script src="/__lanebox/assets/overlay/lane-overlay.js"></script>' + body_tags
+    head_tags = "".join(f'<script src="{s}"></script>' for s in head_scripts)
+
+    sub_filters_lines: list[str] = []
+    if head_tags:
+        sub_filters_lines.append(f"      sub_filter '</head>' '{head_tags}</head>';")
+    if body_tags:
+        sub_filters_lines.append(f"      sub_filter '</body>' '{body_tags}</body>';")
+
+    static_overlay = ("\n".join(sub_filters_lines) + "\n      sub_filter_once on;\n") if sub_filters_lines else ""
+    overlay_block = (
+        '      proxy_set_header Accept-Encoding "";\n' + static_overlay
+        if sub_filters_lines
+        else ""
+    )
+    includes_block = "".join(f"    include {inc};\n" for inc in nginx_includes)
 
     tls_directives = ""
     listen_line = "    listen 80;"
@@ -110,6 +138,7 @@ def render_nginx_config(
         "      proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n"
         "      proxy_set_header X-Forwarded-Proto $scheme;\n"
         "    }\n\n"
+        f"{includes_block}"
         "    location / {\n"
         f"      root {fe_root};\n"
         "      error_page 404 = @upstream_fallback;\n"
@@ -138,6 +167,9 @@ def main(argv: list[str] | None = None) -> int:
         default="/var/lib/lanebox/workspace/frontends",
         help="Directory holding deployed frontend lane static bundles (<frontends_root>/<tag>)",
     )
+    parser.add_argument("--extra-head-script", action="append", default=[], help="Extra <script> injected into </head>")
+    parser.add_argument("--extra-body-script", action="append", default=[], help="Extra <script> injected into </body>")
+    parser.add_argument("--extra-include", action="append", default=[], help="Extra Nginx include directive inside wildcard server")
     parser.add_argument("--tls", action="store_true", help="Enable HTTPS server blocks")
     parser.add_argument("--cert", default="/etc/lanebox/tls/wildcard.crt", help="TLS certificate path")
     parser.add_argument("--key", default="/etc/lanebox/tls/wildcard.key", help="TLS private key path")
@@ -149,6 +181,9 @@ def main(argv: list[str] | None = None) -> int:
         cfg,
         control_upstream=args.control_upstream,
         frontends_root=args.frontends_root,
+        extra_head_scripts=args.extra_head_script,
+        extra_body_scripts=args.extra_body_script,
+        extra_nginx_includes=args.extra_include,
         tls=args.tls,
         cert_path=args.cert,
         key_path=args.key,

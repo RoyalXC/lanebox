@@ -11,9 +11,11 @@ from typing import Any, Callable
 
 from ..config import LaneBoxConfig, default_xmx_for_service
 from ..plugins.builders.custom_shell import CustomShellBuildRunner
+from ..plugins.builders.fast_patch import FastPatchBuildRunner
 from ..plugins.builders.maven import MavenBuildRunner
 from ..plugins.builders.node_pnpm import PnpmBuildRunner
 from ..plugins.registries.nacos import NacosRegistryAdapter
+from ..plugins.registry import PluginRegistry
 from ..store.instances_repo import InstancesRepo
 from ..store.sqlite_store import SQLiteStore, now_iso
 from .git_inspector import count_commits_behind, detect_sql_changes, normalize_tag
@@ -47,6 +49,9 @@ class DeployWorker:
         *,
         workspace_root: Path,
         control_port: int = 18099,
+        plugin_registry: PluginRegistry | None = None,
+        job_logs_dir: Path | None = None,
+        nacos: NacosRegistryAdapter | None = None,
         cmd_runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
         health_timeout: int = 30,
     ) -> None:
@@ -57,8 +62,21 @@ class DeployWorker:
         self.scheduler = scheduler
         self.workspace_root = workspace_root.expanduser().resolve()
         self.control_port = int(control_port)
+        self.plugin_registry = plugin_registry
+        self.job_logs_dir = job_logs_dir.expanduser().resolve() if job_logs_dir is not None else None
+        self.nacos = nacos
         self._cmd_runner = cmd_runner
         self.health_timeout = int(health_timeout)
+
+    def _log_job(self, job_id: str, message: str) -> None:
+        if self.job_logs_dir is None:
+            return
+        self.job_logs_dir.mkdir(parents=True, exist_ok=True)
+        ts = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        log_path = self.job_logs_dir / f"{job_id}.log"
+        lines = [f"[{ts}] {ln}" for ln in str(message or "").splitlines() if ln.strip()] or [f"[{ts}] "]
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n")
 
     def _run_git(self, args: list[str], *, cwd: Path | None = None, timeout: int = 120) -> subprocess.CompletedProcess[str]:
         cmd = ["git"]
@@ -164,8 +182,10 @@ class DeployWorker:
             repo_url = fe_cfg.repo_url
 
         self.store.upsert_job(job_id, status="running", stage="git_sync")
+        self._log_job(job_id, f"stage=git_sync service={service} branch={branch} tag={tag}")
         ok_git, git_info = self._sync_worktree(repo_url, service, branch, tag)
         if not ok_git:
+            self._log_job(job_id, f"error=git_sync_failed detail={git_info['error']}")
             return {"ok": False, "stage": "git_sync", "failure_summary": git_info["error"]}
 
         wt_dir: Path = git_info["worktree_dir"]
@@ -175,6 +195,7 @@ class DeployWorker:
         behind_base_commits: int = int(git_info.get("behind_base_commits") or 0)
 
         self.store.upsert_job(job_id, status="running", stage="building", commit_sha=commit_sha)
+        self._log_job(job_id, f"stage=building commit={commit_sha} changed_files={len(changed_files)}")
         expires_at = (datetime.now(timezone.utc) + timedelta(days=self.cfg.project.ttl_days)).isoformat(timespec="seconds")
 
         if kind == "frontend":
@@ -225,13 +246,47 @@ class DeployWorker:
 
             self.instances.update(_save_fe)
             self.store.record_audit(operator, "deploy_ready", target=service, tag=tag, detail=f"frontend commit={commit_sha}")
+            self._log_job(job_id, f"stage=done frontend_dist={dest_dist}")
             return {"ok": True, "commit_sha": commit_sha, "artifact_path": str(dest_dist)}
 
-        # Backend build (Maven or custom_shell) + schedule + container start
+        # Backend build (custom plugin, custom_shell, fast_patch, or Maven) + schedule + container start
         svc_cfg = self.cfg.backend_services[service]
-        if svc_cfg.builder == "custom_shell":
+        plugin_builder = self.plugin_registry.builders.get(svc_cfg.builder) if self.plugin_registry else None
+        if plugin_builder is not None:
+            runner_obj = (
+                plugin_builder
+                if callable(getattr(plugin_builder, "build", None))
+                else plugin_builder(build_args=svc_cfg.build_args, runner=self._cmd_runner)
+            )
+            bres = runner_obj.build(
+                service=service,
+                branch=branch,
+                workspace_dir=str(wt_dir),
+                force_clean=force_clean,
+            )
+        elif svc_cfg.builder == "custom_shell":
             crunner = CustomShellBuildRunner(command=svc_cfg.build_args, runner=self._cmd_runner)
             bres = crunner.build(service=service, branch=branch, workspace_dir=str(wt_dir), tag=tag, force_clean=force_clean)
+        elif svc_cfg.builder == "maven_fast_patch" or (svc_cfg.builder == "maven_jar" and svc_cfg.fast_patch):
+            inst_snap = self.instances.read()
+            prev_be = (inst_snap.get("backend") or {}).get(f"{service}:{tag}")
+            prior_art = (
+                str(prev_be.get("artifact_path") or "")
+                if isinstance(prev_be, dict)
+                else ""
+            ) or str(job.get("base_jar") or "")
+            patched_out = self.workspace_root / "artifacts" / service / f"{tag}-{commit_sha}.jar"
+            fp_runner = FastPatchBuildRunner(build_args=svc_cfg.build_args, runner=self._cmd_runner)
+            bres = fp_runner.build(
+                service=service,
+                branch=branch,
+                workspace_dir=str(wt_dir),
+                tag=tag,
+                base_jar=prior_art or None,
+                output_jar=patched_out,
+                changed_files=changed_files,
+                force_clean=force_clean,
+            )
         else:
             mvn = MavenBuildRunner(build_args=svc_cfg.build_args, runner=self._cmd_runner)
             bres = mvn.build(
@@ -241,12 +296,17 @@ class DeployWorker:
                 force_clean=force_clean,
                 changed_files=changed_files,
             )
+        build_tail = bres.get("stdout_tail") or bres.get("stderr_tail") or ""
+        if build_tail:
+            self._log_job(job_id, str(build_tail)[-1200:])
         if not bres.get("ok") or not bres.get("artifact_path"):
             detail = bres.get("stderr_tail") or bres.get("stdout_tail") or bres.get("error") or "build produced no artifact"
+            self._log_job(job_id, f"error=build_failed detail={str(detail)[-400:]}")
             return {"ok": False, "stage": "building", "failure_summary": str(detail)[-400:]}
 
         art_path = Path(str(bres["artifact_path"])).resolve()
         self.store.upsert_job(job_id, status="running", stage="starting", commit_sha=commit_sha)
+        self._log_job(job_id, f"stage=starting artifact={art_path} builder_mode={bres.get('mode', bres.get('builder', ''))}")
 
         probes = self.scheduler.probe_all_nodes(self.runtime) if hasattr(self.scheduler, "probe_all_nodes") else {}
         node, sched_err = self.scheduler.select_node(probes, preferred_node=preferred_node, force=force_mem)
@@ -288,11 +348,30 @@ class DeployWorker:
             java_opts_extra=java_flags,
             image=svc_cfg.docker_image,
             network_mode=svc_cfg.network_mode,
+            dns_servers=self.cfg.cluster.dns_servers,
+            extra_hosts=self.cfg.cluster.extra_hosts,
+            volumes=svc_cfg.volumes,
             health_path=svc_cfg.health_path,
             health_timeout=self.health_timeout,
         )
         if not ok_start:
+            self._log_job(job_id, f"error=container_start_failed detail={start_info.get('error')}")
             return {"ok": False, "stage": "starting", "failure_summary": str(start_info.get("error") or "container failed")}
+
+        if self.nacos is not None and self.cfg.cluster.nacos_verify_soak_sec > 0:
+            probe_host = "127.0.0.1" if node.ip in ("", "127.0.0.1", "localhost") else node.ip
+            self._log_job(job_id, f"stage=nacos_verify service={service} target={probe_host}:{host_port}")
+            ok_nacos, nacos_msg = self.nacos.wait_instance_ready(
+                service=service,
+                ip=probe_host,
+                port=host_port,
+                tag=tag,
+                timeout_sec=max(5.0, float(self.health_timeout or 15)),
+                soak_sec=self.cfg.cluster.nacos_verify_soak_sec,
+            )
+            if not ok_nacos:
+                self._log_job(job_id, f"error=nacos_verify_failed detail={nacos_msg}")
+                return {"ok": False, "stage": "starting", "failure_summary": f"nacos readiness check failed: {nacos_msg}"}
 
         def _save_be(doc: dict[str, Any]) -> None:
             doc.setdefault("backend", {})[f"{service}:{tag}"] = {
@@ -323,4 +402,5 @@ class DeployWorker:
             node_id=node.id,
             detail=f"port={host_port} xmx={xmx} commit={commit_sha}",
         )
+        self._log_job(job_id, f"stage=done node={node.id} port={host_port} commit={commit_sha}")
         return {"ok": True, "commit_sha": commit_sha, "artifact_path": str(art_path), "http_port": host_port}

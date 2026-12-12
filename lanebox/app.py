@@ -8,6 +8,7 @@ import re
 import sys
 
 from .api.server import LaneBoxContext, create_http_server
+from .auth.forward_auth import CompositeAuthProvider, ForwardAuthProvider
 from .auth.local_token import LocalTokenAuthProvider
 from .config import load_config
 from .core.deploy_pipeline import DeployPipeline
@@ -20,6 +21,8 @@ from .plugins.mq.rocketmq import RocketMqWorkbenchPlugin
 from .plugins.notifiers.webhook import WebhookNotifier
 from .plugins.registries.config_proxy import SpringConfigProxyAdapter
 from .plugins.registries.nacos import NacosRegistryAdapter
+from .plugins.registry import load_plugin_modules
+from .plugins.vcs import GitHubMergeDetector, GitLabMergeDetector, GitLocalMergeDetector
 from .store.instances_repo import InstancesRepo
 from .store.sqlite_store import SQLiteStore
 
@@ -35,30 +38,30 @@ def build_context(
     store = SQLiteStore(data_dir / "lanebox.db")
     instances = InstancesRepo(data_dir / "instances.json")
     work_dir = data_dir / "workspace"
-    auth = LocalTokenAuthProvider(store, admin_token_env=cfg.security.admin_token_env)
+    job_logs_dir = data_dir / "job-logs"
+    artifacts_root = work_dir / "artifacts"
+
+    plugin_registry = load_plugin_modules(cfg.plugins.modules, cfg)
+    auth_providers: list[object] = []
+    if cfg.security.auth_mode in {"forward_auth", "hybrid"}:
+        auth_providers.append(
+            ForwardAuthProvider(
+                trusted_cidrs=cfg.security.trusted_internal_cidrs,
+                user_header=cfg.security.forward_auth_user_header,
+                role_header=cfg.security.forward_auth_role_header,
+                admin_users=cfg.security.forward_auth_admin_users,
+            )
+        )
+    auth_providers.extend(plugin_registry.auth_providers)
+    if cfg.security.auth_mode != "forward_auth":
+        auth_providers.append(LocalTokenAuthProvider(store, admin_token_env=cfg.security.admin_token_env))
+    auth = CompositeAuthProvider(auth_providers)
+
     web_dir = Path(__file__).resolve().parent / "web"
     dash_url = f"https://deploy.{cfg.project.base_domain}"
     notifiers = [WebhookNotifier(p, store, dashboard_url=dash_url) for p in cfg.notifications.providers]
-    runtime = DockerRuntimeDriver(cfg, instances, store)
+    runtime = DockerRuntimeDriver(cfg, instances, store, container_hooks=plugin_registry.container_hooks)
     scheduler = NodeScheduler(cfg)
-    worker = DeployWorker(
-        cfg,
-        store,
-        instances,
-        runtime,
-        scheduler,
-        workspace_root=work_dir,
-        control_port=control_port,
-        health_timeout=health_timeout,
-    )
-    pipeline = DeployPipeline(cfg, store, notifiers=notifiers, worker_fn=worker.execute)
-    xxl = XxlJobCoordinator(cfg, store, instances, runtime=runtime)
-    mq_plugin = RocketMqWorkbenchPlugin(cfg)
-    xxl_cfg = cfg.adapters.get("xxl_job") or {}
-    config_proxy = SpringConfigProxyAdapter(
-        control_port=control_port,
-        xxl_proxy_enabled=bool(xxl_cfg.get("enabled", True)),
-    )
     nacos_cfg = cfg.adapters.get("nacos") or {}
     nacos = (
         NacosRegistryAdapter(
@@ -68,6 +71,27 @@ def build_context(
         )
         if nacos_cfg.get("enabled")
         else None
+    )
+    worker = DeployWorker(
+        cfg,
+        store,
+        instances,
+        runtime,
+        scheduler,
+        workspace_root=work_dir,
+        control_port=control_port,
+        plugin_registry=plugin_registry,
+        job_logs_dir=job_logs_dir,
+        nacos=nacos,
+        health_timeout=health_timeout,
+    )
+    pipeline = DeployPipeline(cfg, store, notifiers=notifiers, worker_fn=worker.execute)
+    xxl = XxlJobCoordinator(cfg, store, instances, runtime=runtime)
+    mq_plugin = RocketMqWorkbenchPlugin(cfg)
+    xxl_cfg = cfg.adapters.get("xxl_job") or {}
+    config_proxy = SpringConfigProxyAdapter(
+        control_port=control_port,
+        xxl_proxy_enabled=bool(xxl_cfg.get("enabled", True)),
     )
     return LaneBoxContext(
         cfg=cfg,
@@ -81,6 +105,9 @@ def build_context(
         xxl=xxl,
         mq_plugin=mq_plugin,
         work_dir=work_dir,
+        job_logs_dir=job_logs_dir,
+        artifacts_root=artifacts_root,
+        plugin_registry=plugin_registry,
         config_proxy=config_proxy,
         nacos=nacos,
         notifiers=notifiers,
@@ -179,6 +206,28 @@ def main(argv: list[str] | None = None) -> int:
         monitor: LaneMonitor | None = None
         if float(args.monitor_interval or 0) > 0:
             assert ctx.runtime is not None and ctx.scheduler is not None
+            detectors: list[object] = list(ctx.plugin_registry.merge_detectors) if ctx.plugin_registry else []
+            vcs_cfg = ctx.cfg.adapters.get("vcs") or {}
+            vtype = str(vcs_cfg.get("type") or "").strip().lower()
+            if vtype == "gitlab" and vcs_cfg.get("api_url"):
+                detectors.append(
+                    GitLabMergeDetector(
+                        str(vcs_cfg.get("api_url")),
+                        vcs_cfg.get("projects") or str(vcs_cfg.get("project_path") or ""),
+                        token_env=str(vcs_cfg.get("token_env") or "GITLAB_TOKEN"),
+                        target_branch=str(vcs_cfg.get("target_branch") or "main"),
+                    )
+                )
+            elif vtype == "github" and vcs_cfg.get("repos"):
+                detectors.append(
+                    GitHubMergeDetector(
+                        vcs_cfg.get("repos"),
+                        api_url=str(vcs_cfg.get("api_url") or "https://api.github.com"),
+                        token_env=str(vcs_cfg.get("token_env") or "GITHUB_TOKEN"),
+                        target_branch=str(vcs_cfg.get("target_branch") or "main"),
+                    )
+                )
+            detectors.append(GitLocalMergeDetector())
             monitor = LaneMonitor(
                 ctx.cfg,
                 ctx.store,
@@ -186,6 +235,8 @@ def main(argv: list[str] | None = None) -> int:
                 ctx.runtime,
                 ctx.scheduler,
                 notifiers=ctx.notifiers,
+                merge_detectors=detectors,
+                artifacts_root=ctx.artifacts_root,
                 interval_sec=float(args.monitor_interval),
                 work_dir=ctx.work_dir,
             )

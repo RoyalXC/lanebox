@@ -4,6 +4,27 @@ All notable changes to LaneBox are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-13
+
+### Added
+
+- **Enterprise plugin & extension architecture**:
+  - Added [`PluginRegistry`](lanebox/plugins/registry.py) and `plugins.modules` dynamic loader (`register_lanebox_plugin(registry, cfg)`).
+  - Extended [`lanebox/plugins/base.py`](lanebox/plugins/base.py) with `MergeDetector`, `ContainerHook`, and `ExtRouteHandler` mounted under `GET/POST/DELETE /api/v1/ext/<plugin_id>/<subpath>`.
+  - Enhanced `GET /api/v1/plugins` (`lanectl plugins`, MCP `lane_plugins`) to report loaded extension modules, custom builders, and workbench plugins.
+- **Forward-Auth & hybrid authentication**: added [`ForwardAuthProvider`](lanebox/auth/forward_auth.py) and `CompositeAuthProvider` supporting `security.auth_mode: forward_auth | hybrid | local_token` with strict CIDR peer validation.
+- **ABI-guarded Java incremental fast-patch builder**: added [`FastPatchBuildRunner`](lanebox/plugins/builders/fast_patch.py) (`builder: maven_fast_patch` or `fast_patch: true`), automatically guarding `pom.xml`, `*.sql`, config, shared contract modules, and DTO/Entity/Event packages while preserving `BOOT-INF/lib/` `ZIP_STORED` layout in fat JAR overlays.
+- **Persistent job logs & SSE real-time streaming**:
+  - `DeployWorker` writes persistent job logs (`<data-dir>/job-logs/<job_id>.log`), exposed via `GET /api/v1/jobs/<id>/log`, `lanectl job-log`, and MCP `lane_job_log` (**18 MCP tools total**).
+  - Added `GET /api/v1/jobs/<id>/stream` and `GET /api/v1/logs/<service>/<tag>/stream` SSE endpoints.
+- **Artifact disk quota GC & Nacos readiness soak**:
+  - Added [`prune_artifacts`](lanebox/core/artifact_gc.py) (plus `POST /api/v1/gc`, `lanectl gc`, and monitor sweep GC) protecting active lane artifacts.
+  - Added `NacosRegistryAdapter.wait_instance_ready` triggered when `cluster.nacos_verify_soak_sec > 0`.
+- **VCS merge detectors & grace period**: added `GitLabMergeDetector`, `GitHubMergeDetector`, and `GitLocalMergeDetector` in [`lanebox/plugins/vcs`](lanebox/plugins/vcs/merge_detectors.py) plus `cluster.merged_grace_minutes` in `LaneMonitor`.
+- **Container network/volume injection & RocketMQ HTTP/CLI bridge**: added `cluster.dns_servers`, `cluster.extra_hosts`, `services.backend.<svc>.volumes`, and `GET /api/v1/mq/topics`, `POST /api/v1/mq/query`, `POST /api/v1/mq/replay` in `RocketMqWorkbenchPlugin`.
+- **Nginx extension injection**: `render_nginx.py` and `plugins:` config now support `extra_head_scripts`, `extra_body_scripts`, and `extra_nginx_includes`.
+- **Documentation**: added [`docs/PLUGINS.md`](docs/PLUGINS.md).
+
 ## [0.3.0] - 2026-12-12
 
 ### Added

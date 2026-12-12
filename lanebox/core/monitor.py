@@ -10,9 +10,10 @@ from typing import Any
 
 from ..config import LaneBoxConfig
 from ..plugins.base import Notifier
+from ..plugins.vcs import GitLocalMergeDetector
 from ..store.instances_repo import InstancesRepo
 from ..store.sqlite_store import SQLiteStore
-from .git_inspector import is_commit_merged_into_base
+from .artifact_gc import prune_artifacts
 from .lane_lifecycle import _parse_iso
 from .runtime_driver import DockerRuntimeDriver
 from .scheduler import NodeScheduler
@@ -30,6 +31,8 @@ class LaneMonitor:
         scheduler: NodeScheduler,
         *,
         notifiers: list[Notifier] | None = None,
+        merge_detectors: list[Any] | None = None,
+        artifacts_root: Path | None = None,
         interval_sec: float = 30.0,
         work_dir: Path | None = None,
     ) -> None:
@@ -39,6 +42,8 @@ class LaneMonitor:
         self.runtime = runtime
         self.scheduler = scheduler
         self.notifiers = list(notifiers or [])
+        self.merge_detectors = list(merge_detectors) if merge_detectors else [GitLocalMergeDetector()]
+        self.artifacts_root = artifacts_root
         self.interval_sec = max(1.0, float(interval_sec or 30.0))
         self.work_dir = work_dir
         self._stop_evt = threading.Event()
@@ -91,28 +96,73 @@ class LaneMonitor:
             if self.cfg.cluster.auto_teardown_merged and auto_reap and not meta.get("demo_static"):
                 wt_raw = str(meta.get("worktree_dir") or "").strip()
                 csha = str(meta.get("commit") or "").strip()
-                if wt_raw and csha and Path(wt_raw).is_dir() and is_commit_merged_into_base(Path(wt_raw), csha):
-                    sc, _ = self.runtime.teardown_service(
-                        svc,
-                        tag,
-                        operator="system-merge-reaper",
-                        work_dir=self.work_dir,
-                    )
-                    if sc < 400:
-                        reaped.append(key)
-                        self._emit(
-                            event="merged_auto_teardown",
-                            title=f"Merged Branch Auto-Teardown · {svc} [{tag}]",
-                            lines=[
-                                f"**Service**: `{svc}`",
-                                f"**Lane**: `{tag}`",
-                                f"**Commit**: `{csha}` merged into base branch",
-                            ],
-                            dedup_key=f"merged_reap:{key}:{csha}",
-                            cooldown_sec=86400,
-                            color="green",
+                br_name = str(meta.get("branch") or "").strip()
+                merged_res: dict[str, Any] = {}
+                for det in self.merge_detectors:
+                    try:
+                        cand = det.is_merged(
+                            service=svc,
+                            branch=br_name,
+                            commit_sha=csha,
+                            worktree_dir=wt_raw,
                         )
-                    continue
+                    except Exception:
+                        cand = {}
+                    if isinstance(cand, dict) and cand.get("merged"):
+                        merged_res = cand
+                        break
+
+                if merged_res.get("merged"):
+                    grace_min = int(self.cfg.cluster.merged_grace_minutes or 0)
+                    should_reap_now = True
+                    if grace_min > 0:
+                        merged_at_dt = _parse_iso(str(merged_res.get("merged_at") or "")) or _parse_iso(
+                            str(meta.get("merged_detected_at") or "")
+                        )
+                        if merged_at_dt is None:
+                            det_iso = cur_now.isoformat(timespec="seconds")
+
+                            def _mark_detected(doc: dict[str, Any], k: str = key, ts: str = det_iso) -> None:
+                                m = (doc.get("backend") or {}).get(k)
+                                if isinstance(m, dict) and not m.get("merged_detected_at"):
+                                    m["merged_detected_at"] = ts
+
+                            self.instances.update(_mark_detected)
+                            should_reap_now = False
+                        elif (cur_now - merged_at_dt) < timedelta(minutes=grace_min):
+                            if not meta.get("merged_detected_at"):
+                                det_iso = merged_at_dt.isoformat(timespec="seconds")
+
+                                def _save_merged_ts(doc: dict[str, Any], k: str = key, ts: str = det_iso) -> None:
+                                    m = (doc.get("backend") or {}).get(k)
+                                    if isinstance(m, dict):
+                                        m["merged_detected_at"] = ts
+
+                                self.instances.update(_save_merged_ts)
+                            should_reap_now = False
+
+                    if should_reap_now:
+                        sc, _ = self.runtime.teardown_service(
+                            svc,
+                            tag,
+                            operator="system-merge-reaper",
+                            work_dir=self.work_dir,
+                        )
+                        if sc < 400:
+                            reaped.append(key)
+                            self._emit(
+                                event="merged_auto_teardown",
+                                title=f"Merged Branch Auto-Teardown · {svc} [{tag}]",
+                                lines=[
+                                    f"**Service**: `{svc}`",
+                                    f"**Lane**: `{tag}`",
+                                    f"**Commit**: `{csha}` merged into base branch",
+                                ],
+                                dedup_key=f"merged_reap:{key}:{csha}",
+                                cooldown_sec=86400,
+                                color="green",
+                            )
+                        continue
 
             exp_str = str(meta.get("expires_at") or "").strip()
             exp_dt = _parse_iso(exp_str)
@@ -243,11 +293,28 @@ class LaneMonitor:
                     color="orange",
                 )
 
+        gc_summary: dict[str, Any] = {"ok": True, "removed": [], "freed_bytes": 0, "remaining_bytes": 0}
+        art_root = self.artifacts_root or ((self.work_dir / "artifacts") if self.work_dir and (self.work_dir / "artifacts").is_dir() else None)
+        if auto_reap and art_root is not None and art_root.is_dir():
+            active_inst = self.instances.read()
+            active_paths = [
+                str(m.get("artifact_path") or "")
+                for m in (active_inst.get("backend") or {}).values()
+                if isinstance(m, dict) and m.get("artifact_path")
+            ]
+            gc_summary = prune_artifacts(
+                art_root,
+                active_paths=active_paths,
+                max_per_service=self.cfg.cluster.artifact_max_per_service,
+                max_total_mb=self.cfg.cluster.artifact_max_total_mb,
+            )
+
         return {
             "abnormal": abnormal_found,
             "ttl_warned": ttl_warned,
             "reaped": reaped,
             "low_mem_nodes": low_mem_nodes,
+            "gc": gc_summary,
         }
 
     def _loop(self) -> None:

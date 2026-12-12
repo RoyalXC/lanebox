@@ -18,10 +18,19 @@ security:
   admin_token_env: LANEBOX_ADMIN_TOKEN
   enable_local_ca: true
   trusted_internal_cidrs: ["127.0.0.1/32", "172.17.0.0/16"]
+  # forward_auth_user_header: X-Forwarded-User
+  # forward_auth_role_header: X-Forwarded-Role
+  # forward_auth_admin_users: []
 
 cluster:
   min_free_mem_mb: 1536
   auto_teardown_merged: false
+  merged_grace_minutes: 0
+  artifact_max_per_service: 6
+  artifact_max_total_mb: 3072
+  # dns_servers: ["127.0.0.1"]
+  # extra_hosts: ["mock-db.internal:10.0.0.10"]
+  # nacos_verify_soak_sec: 2.0
   sql_change_patterns:
     - "\\.sql$"
     - "/db/migration/"
@@ -91,3 +100,9 @@ notifications:
         - ttl_expiring
         - merged_auto_teardown
         - host_resource_low
+
+# Optional enterprise plugin pack extensions (external Python modules, Nginx scripts/includes)
+# plugins:
+#   modules: ["my_enterprise_pack"]
+#   extra_head_scripts: ["/__lanebox_ext/auth-bridge.js"]
+#   extra_nginx_includes: ["/etc/lanebox/nginx-custom/*.conf"]

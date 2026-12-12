@@ -492,6 +492,50 @@ def cmd_routes(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_job_log(args: argparse.Namespace) -> int:
+    url, token = get_conn(args.url)
+    lines = max(1, min(2000, int(args.lines or 200)))
+    data = api_call(
+        url,
+        token,
+        "GET",
+        f"/api/v1/jobs/{urllib.parse.quote(args.job_id)}/log?lines={lines}",
+    )
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+    else:
+        job = data.get("job") or {}
+        print(f"Job {job.get('job_id')} | status={job.get('status')} stage={job.get('stage')}")
+        if data.get("logs"):
+            print(data["logs"])
+    return 0
+
+
+def cmd_plugins(args: argparse.Namespace) -> int:
+    url, token = get_conn(args.url)
+    data = api_call(url, token, "GET", "/api/v1/plugins")
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+    else:
+        for pl in data.get("plugins") or []:
+            print(f"  - {pl.get('plugin_id')} ({pl.get('kind', 'plugin')}) enabled={pl.get('enabled')}")
+        if data.get("loaded_modules"):
+            print("Loaded modules:", ", ".join(data["loaded_modules"]))
+    return 0
+
+
+def cmd_gc(args: argparse.Namespace) -> int:
+    url, token = get_conn(args.url)
+    data = api_call(url, token, "POST", "/api/v1/gc", body={})
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+    else:
+        removed = len(data.get("removed") or [])
+        freed_mb = round(int(data.get("freed_bytes") or 0) / (1024 * 1024), 2)
+        print(f"Artifact GC complete: removed={removed} freed={freed_mb} MB")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="lanectl", description="LaneBox CLI client")
     parser.add_argument("--url", help="Override LANEBOX_URL")
@@ -643,6 +687,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_rt = sub.add_parser("routes", help="Inspect dynamic service-to-lane route snapshot")
     p_rt.add_argument("--json", action="store_true")
     p_rt.set_defaults(func=cmd_routes)
+
+    p_jl = sub.add_parser("job-log", help="Fetch persistent deployment job log")
+    p_jl.add_argument("--job-id", required=True)
+    p_jl.add_argument("--lines", type=int, default=200)
+    p_jl.add_argument("--json", action="store_true")
+    p_jl.set_defaults(func=cmd_job_log)
+
+    p_pl = sub.add_parser("plugins", help="List built-in and dynamically loaded plugins")
+    p_pl.add_argument("--json", action="store_true")
+    p_pl.set_defaults(func=cmd_plugins)
+
+    p_gc = sub.add_parser("gc", help="Run artifact disk quota garbage collection (admin only)")
+    p_gc.add_argument("--json", action="store_true")
+    p_gc.set_defaults(func=cmd_gc)
 
     return parser
 

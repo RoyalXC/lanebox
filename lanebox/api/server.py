@@ -9,6 +9,7 @@ import ipaddress
 import json
 import mimetypes
 from pathlib import Path
+import time
 from typing import Any
 import urllib.error
 import urllib.parse
@@ -16,9 +17,10 @@ import urllib.request
 
 from .. import __version__
 from ..config import ClusterNodeConfig, LaneBoxConfig, service_default_xmx_map
+from ..core.artifact_gc import prune_artifacts
 from ..core.deploy_pipeline import DeployPipeline
 from ..core.lane_lifecycle import build_lane_matrix, build_lanes_summary, renew_lane_ttl
-from ..core.runtime_driver import DockerRuntimeDriver
+from ..core.runtime_driver import DockerRuntimeDriver, mask_secrets
 from ..core.scheduler import NodeScheduler
 from ..core.smoke_probe import TAG_SAFE_RE, run_smoke_probe
 from ..core.xxl_coordinator import XxlJobCoordinator
@@ -26,6 +28,7 @@ from ..plugins.base import AuthProvider, Identity
 from ..plugins.mq.rocketmq import RocketMqWorkbenchPlugin
 from ..plugins.registries.config_proxy import SpringConfigProxyAdapter
 from ..plugins.registries.nacos import NacosRegistryAdapter
+from ..plugins.registry import PluginRegistry
 from ..store.instances_repo import InstancesRepo
 from ..store.sqlite_store import SQLiteStore
 
@@ -45,13 +48,23 @@ class LaneBoxContext:
     xxl: XxlJobCoordinator | None = None
     mq_plugin: RocketMqWorkbenchPlugin | None = None
     work_dir: Path | None = None
+    job_logs_dir: Path | None = None
+    artifacts_root: Path | None = None
+    plugin_registry: PluginRegistry | None = None
     config_proxy: SpringConfigProxyAdapter | None = None
     nacos: NacosRegistryAdapter | None = None
     notifiers: list[Any] | None = None
 
     def __post_init__(self) -> None:
+        if self.plugin_registry is None:
+            self.plugin_registry = PluginRegistry()
         if self.runtime is None:
-            self.runtime = DockerRuntimeDriver(self.cfg, self.instances, self.store)
+            self.runtime = DockerRuntimeDriver(
+                self.cfg,
+                self.instances,
+                self.store,
+                container_hooks=self.plugin_registry.container_hooks,
+            )
         if self.scheduler is None:
             self.scheduler = NodeScheduler(self.cfg)
         if self.pipeline is None:
@@ -60,6 +73,8 @@ class LaneBoxContext:
             self.xxl = XxlJobCoordinator(self.cfg, self.store, self.instances, runtime=self.runtime)
         if self.mq_plugin is None:
             self.mq_plugin = RocketMqWorkbenchPlugin(self.cfg)
+        if self.artifacts_root is None and self.work_dir is not None:
+            self.artifacts_root = self.work_dir / "artifacts"
         if self.config_proxy is None:
             xxl_cfg = self.cfg.adapters.get("xxl_job") or {}
             self.config_proxy = SpringConfigProxyAdapter(xxl_proxy_enabled=bool(xxl_cfg.get("enabled", True)))
@@ -191,7 +206,11 @@ def create_http_server(ctx: LaneBoxContext, host: str = "127.0.0.1", port: int =
             return any(ip_obj in net for net in trusted_nets)
 
         def _require_auth(self) -> Identity | None:
-            ident = ctx.auth.authenticate(self.headers)
+            client_ip = str(self.client_address[0] or "")
+            try:
+                ident = ctx.auth.authenticate(self.headers, client_ip=client_ip)  # type: ignore[call-arg]
+            except TypeError:
+                ident = ctx.auth.authenticate(self.headers)
             if ident is None:
                 self._send_json(
                     int(HTTPStatus.UNAUTHORIZED),
@@ -199,6 +218,64 @@ def create_http_server(ctx: LaneBoxContext, host: str = "127.0.0.1", port: int =
                 )
                 return None
             return ident
+
+        def _send_sse_headers(self) -> None:
+            self.send_response(int(HTTPStatus.OK))
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+
+        def _write_sse_event(self, event_name: str, data_obj: Any) -> bool:
+            chunk = f"event: {event_name}\ndata: {json.dumps(data_obj, ensure_ascii=False)}\n\n".encode("utf-8")
+            try:
+                self.wfile.write(chunk)
+                self.wfile.flush()
+                return True
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                return False
+
+        def _read_job_log_lines(self, job_id: str, *, lines: int = 200) -> list[str]:
+            if ctx.job_logs_dir is None:
+                return []
+            base = ctx.job_logs_dir.resolve()
+            candidate = (base / f"{job_id}.log").resolve()
+            try:
+                candidate.relative_to(base)
+            except ValueError:
+                return []
+            if not candidate.is_file():
+                return []
+            raw = candidate.read_text(encoding="utf-8", errors="replace").splitlines()
+            masked = [mask_secrets(ln) for ln in raw]
+            return masked[-max(1, min(2000, lines)):]
+
+        def _handle_ext_route(
+            self,
+            method: str,
+            path: str,
+            qs: dict[str, list[str]],
+            body: Any,
+            ident: Identity,
+        ) -> bool:
+            if not path.startswith("/api/v1/ext/"):
+                return False
+            assert ctx.plugin_registry is not None
+            rel = path.removeprefix("/api/v1/ext/")
+            seg_parts = rel.split("/", 1)
+            plugin_id = urllib.parse.unquote(seg_parts[0]).strip().lower()
+            subpath = "/" + urllib.parse.unquote(seg_parts[1]).lstrip("/") if len(seg_parts) > 1 else "/"
+            handler = ctx.plugin_registry.ext_routes.get(plugin_id)
+            if handler is None:
+                self._send_json(int(HTTPStatus.NOT_FOUND), {"error": f"extension route not registered: {plugin_id}"})
+                return True
+            try:
+                code, payload = handler(method, subpath, qs, body, ident, ctx)
+            except Exception as exc:
+                self._send_json(int(HTTPStatus.INTERNAL_SERVER_ERROR), {"error": f"extension error: {str(exc)[:200]}"})
+                return True
+            self._send_json(int(code), payload if isinstance(payload, dict) else {"ok": True, "data": payload})
+            return True
 
         def _handle_config_proxy(self, path: str, query: str) -> None:
             if not self._is_internal_trusted():
@@ -395,24 +472,37 @@ def create_http_server(ctx: LaneBoxContext, host: str = "127.0.0.1", port: int =
                 return
 
             if path == "/api/v1/plugins":
-                assert ctx.mq_plugin is not None
+                assert ctx.mq_plugin is not None and ctx.plugin_registry is not None
                 xxl_enabled = bool((ctx.cfg.adapters.get("xxl_job") or {}).get("enabled", False))
+                plugins_list: list[dict[str, Any]] = [
+                    {"plugin_id": "routing_matrix", "name": "Routing Matrix", "enabled": True, "kind": "builtin"},
+                    {"plugin_id": "logs", "name": "Quick Logs", "enabled": True, "kind": "builtin"},
+                    {"plugin_id": "xxl_job", "name": "XXL-JOB Trigger", "enabled": xxl_enabled, "kind": "builtin"},
+                    {
+                        **ctx.mq_plugin.describe(),
+                        "enabled": ctx.mq_plugin.is_enabled(),
+                        "kind": "builtin",
+                    },
+                ]
+                plugins_list.extend(ctx.plugin_registry.describe_plugins())
                 self._send_json(
                     int(HTTPStatus.OK),
                     {
                         "ok": True,
-                        "plugins": [
-                            {"plugin_id": "routing_matrix", "name": "Routing Matrix", "enabled": True},
-                            {"plugin_id": "logs", "name": "Quick Logs", "enabled": True},
-                            {"plugin_id": "xxl_job", "name": "XXL-JOB Trigger", "enabled": xxl_enabled},
-                            {
-                                "plugin_id": ctx.mq_plugin.plugin_id,
-                                "name": "MQ Replay",
-                                "enabled": ctx.mq_plugin.is_enabled(),
-                            },
-                        ],
+                        "plugins": plugins_list,
+                        "loaded_modules": list(ctx.plugin_registry.loaded_modules),
                     },
                 )
+                return
+
+            if path == "/api/v1/mq/topics":
+                assert ctx.mq_plugin is not None
+                code, payload = ctx.mq_plugin.list_topics()
+                self._send_json(code, payload)
+                return
+
+            if path.startswith("/api/v1/ext/"):
+                self._handle_ext_route("GET", path, qs, None, ident)
                 return
 
             if path == "/api/v1/jobs":
@@ -426,7 +516,59 @@ def create_http_server(ctx: LaneBoxContext, host: str = "127.0.0.1", port: int =
                 return
 
             if path.startswith("/api/v1/jobs/"):
-                jid = urllib.parse.unquote(path.removeprefix("/api/v1/jobs/")).strip("/")
+                rel_job = path.removeprefix("/api/v1/jobs/")
+                parts = [urllib.parse.unquote(seg).strip() for seg in rel_job.split("/")]
+                if len(parts) == 2 and parts[1] == "log":
+                    jid = parts[0]
+                    job = ctx.store.get_job(jid)
+                    if job is None:
+                        self._send_json(int(HTTPStatus.NOT_FOUND), {"error": f"job not found: {jid}"})
+                        return
+                    try:
+                        nlines = int((qs.get("lines") or ["200"])[0])
+                    except ValueError:
+                        nlines = 200
+                    lines_out = self._read_job_log_lines(jid, lines=nlines)
+                    self._send_json(
+                        int(HTTPStatus.OK),
+                        {
+                            "ok": True,
+                            "job": job,
+                            "logs": "\n".join(lines_out),
+                            "lines": len(lines_out),
+                        },
+                    )
+                    return
+
+                if len(parts) == 2 and parts[1] == "stream":
+                    jid = parts[0]
+                    job = ctx.store.get_job(jid)
+                    if job is None:
+                        self._send_json(int(HTTPStatus.NOT_FOUND), {"error": f"job not found: {jid}"})
+                        return
+                    try:
+                        max_wait = max(0.5, min(300.0, float((qs.get("max_wait") or ["60"])[0])))
+                    except ValueError:
+                        max_wait = 60.0
+                    self._send_sse_headers()
+                    deadline = time.monotonic() + max_wait
+                    sent_count = 0
+                    while True:
+                        all_lines = self._read_job_log_lines(jid, lines=2000)
+                        while sent_count < len(all_lines):
+                            if not self._write_sse_event("log", {"line": all_lines[sent_count]}):
+                                return
+                            sent_count += 1
+                        cur_job = ctx.store.get_job(jid) or job
+                        if cur_job.get("status") in {"succeeded", "failed", "cancelled"} or time.monotonic() >= deadline:
+                            self._write_sse_event(
+                                "done",
+                                {"status": cur_job.get("status"), "stage": cur_job.get("stage")},
+                            )
+                            return
+                        time.sleep(0.25)
+
+                jid = urllib.parse.unquote(rel_job).strip("/")
                 job = ctx.store.get_job(jid)
                 if job is None:
                     self._send_json(int(HTTPStatus.NOT_FOUND), {"error": f"job not found: {jid}"})
@@ -455,7 +597,41 @@ def create_http_server(ctx: LaneBoxContext, host: str = "127.0.0.1", port: int =
                     code, payload = ctx.runtime.summarize_logs(parts[0], parts[1])
                     self._send_json(code, payload)
                     return
-                self._send_json(int(HTTPStatus.BAD_REQUEST), {"error": "expected /api/v1/logs/<service>/<tag>[/summary]"})
+                if len(parts) == 3 and parts[2] == "stream":
+                    try:
+                        max_wait = max(0.5, min(300.0, float((qs.get("max_wait") or ["30"])[0])))
+                    except ValueError:
+                        max_wait = 30.0
+                    try:
+                        nlines = max(1, min(500, int((qs.get("lines") or ["100"])[0])))
+                    except ValueError:
+                        nlines = 100
+                    code, payload = ctx.runtime.fetch_logs(parts[0], parts[1], lines=nlines)
+                    if code >= 400:
+                        self._send_json(code, payload)
+                        return
+                    self._send_sse_headers()
+                    seen_lines: list[str] = []
+                    deadline = time.monotonic() + max_wait
+                    while True:
+                        sc, sp = ctx.runtime.fetch_logs(parts[0], parts[1], lines=nlines)
+                        if sc < 400:
+                            cur_lines = str(sp.get("logs") or "").splitlines()
+                            if not seen_lines:
+                                new_lines = cur_lines
+                            elif len(cur_lines) >= len(seen_lines) and cur_lines[: len(seen_lines)] == seen_lines:
+                                new_lines = cur_lines[len(seen_lines):]
+                            else:
+                                new_lines = [ln for ln in cur_lines if ln not in seen_lines]
+                            for ln in new_lines:
+                                if not self._write_sse_event("log", {"line": ln}):
+                                    return
+                            seen_lines = cur_lines
+                        if time.monotonic() >= deadline:
+                            self._write_sse_event("done", {"service": parts[0], "tag": parts[1]})
+                            return
+                        time.sleep(0.3)
+                self._send_json(int(HTTPStatus.BAD_REQUEST), {"error": "expected /api/v1/logs/<service>/<tag>[/summary|stream]"})
                 return
 
             if path.startswith("/api/v1/xxl/"):
@@ -529,6 +705,73 @@ def create_http_server(ctx: LaneBoxContext, host: str = "127.0.0.1", port: int =
 
             body = self._read_json()
             if body is None:
+                return
+
+            if path == "/api/v1/mq/query":
+                assert ctx.mq_plugin is not None
+                code, payload = ctx.mq_plugin.query_messages(
+                    str(body.get("topic") or ""),
+                    tag=str(body.get("tag") or ""),
+                    limit=int(body.get("limit") or 20),
+                )
+                self._send_json(code, payload)
+                return
+
+            if path == "/api/v1/mq/replay":
+                assert ctx.mq_plugin is not None
+                topic_val = str(body.get("topic") or "")
+                tag_val = str(body.get("tag") or "")
+                code, payload = ctx.mq_plugin.replay_message(
+                    topic_val,
+                    tag=tag_val,
+                    msg_id=str(body.get("msg_id") or ""),
+                    body=str(body.get("body") or ""),
+                    properties=body.get("properties") if isinstance(body.get("properties"), dict) else None,
+                )
+                if code < 400:
+                    ctx.store.record_audit(
+                        ident.operator,
+                        "mq_replay",
+                        target=topic_val,
+                        tag=tag_val,
+                        detail=f"msg_id={str(body.get('msg_id') or '')[:64]}",
+                        auth_source=ident.auth_source,
+                    )
+                self._send_json(code, payload)
+                return
+
+            if path == "/api/v1/gc":
+                if ident.role != "admin":
+                    self._send_json(int(HTTPStatus.FORBIDDEN), {"error": "admin role required for garbage collection"})
+                    return
+                art_root = ctx.artifacts_root or (ctx.work_dir / "artifacts" if ctx.work_dir else None)
+                if art_root is None:
+                    self._send_json(int(HTTPStatus.OK), {"ok": True, "removed": [], "freed_bytes": 0, "remaining_bytes": 0})
+                    return
+                inst = ctx.instances.read()
+                active_paths = [
+                    str(m.get("artifact_path") or "")
+                    for m in (inst.get("backend") or {}).values()
+                    if isinstance(m, dict) and m.get("artifact_path")
+                ]
+                gc_res = prune_artifacts(
+                    art_root,
+                    active_paths=active_paths,
+                    max_per_service=ctx.cfg.cluster.artifact_max_per_service,
+                    max_total_mb=ctx.cfg.cluster.artifact_max_total_mb,
+                )
+                ctx.store.record_audit(
+                    ident.operator,
+                    "artifact_gc",
+                    detail=f"removed={len(gc_res['removed'])} freed_bytes={gc_res['freed_bytes']}",
+                    auth_source=ident.auth_source,
+                )
+                self._send_json(int(HTTPStatus.OK), gc_res)
+                return
+
+            if path.startswith("/api/v1/ext/"):
+                qs = urllib.parse.parse_qs(parsed.query)
+                self._handle_ext_route("POST", path, qs, body, ident)
                 return
 
             if path == "/api/v1/deploy":
@@ -721,6 +964,11 @@ def create_http_server(ctx: LaneBoxContext, host: str = "127.0.0.1", port: int =
 
             ident = self._require_auth()
             if ident is None:
+                return
+
+            if path.startswith("/api/v1/ext/"):
+                qs = urllib.parse.parse_qs(parsed.query)
+                self._handle_ext_route("DELETE", path, qs, None, ident)
                 return
 
             assert ctx.runtime is not None

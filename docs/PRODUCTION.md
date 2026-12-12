@@ -13,8 +13,9 @@ python3 -m lanebox validate --config /etc/lanebox/lanebox.yaml
 
 Edit `/etc/lanebox/lanebox.yaml` to set:
 
-- `security.auth_mode: local_token` and `security.admin_token_env` (defaults to `LANEBOX_ADMIN_TOKEN`)
-- `security.trusted_internal_cidrs` if internal workers/containers call `/internal/*` over a private subnet rather than loopback
+- `security.auth_mode: local_token | forward_auth | hybrid` and `security.admin_token_env` (defaults to `LANEBOX_ADMIN_TOKEN`)
+- `security.trusted_internal_cidrs` if reverse proxies or internal workers call Forward-Auth or `/internal/*` endpoints
+- `plugins.modules` for external corporate SSO / VCS / custom builder packs (see [`docs/PLUGINS.md`](./PLUGINS.md))
 - `services.backend` / `services.frontend` and `cluster.nodes`
 
 ## 2. Deployment Modes
@@ -96,4 +97,5 @@ See [`SECURITY.md`](../SECURITY.md) for the full threat model. Production essent
 
 - Keep `--host 127.0.0.1` on `python3 -m lanebox serve` and terminate TLS/external traffic in Nginx.
 - All `/internal/*` routes strip/reject requests bearing `X-Forwarded-For` or `X-Real-IP` headers and only accept loopback or explicit `security.trusted_internal_cidrs`.
-- Enable `cluster.auto_teardown_merged: true` in `lanebox.yaml` so `monitor.py` automatically tears down active lanes whose deployed commit has been merged into the service's `base_branch` and emits a `merged_auto_teardown` webhook notification.
+- Enable `cluster.auto_teardown_merged: true` (optionally with `cluster.merged_grace_minutes: 30`) so `monitor.py` reaps merged lanes safely and runs disk quota artifact GC (`cluster.artifact_max_per_service` / `artifact_max_total_mb`).
+- See [`docs/PLUGINS.md`](./PLUGINS.md) for wiring Forward-Auth, ABI-guarded `maven_fast_patch`, SSE streams, RocketMQ replay bridge, and Nginx extensions.

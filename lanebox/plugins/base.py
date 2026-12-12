@@ -1,9 +1,9 @@
-"""Protocol contracts defining LaneBox's 6 pluggable architecture slots."""
+"""Protocol contracts defining LaneBox's pluggable extension slots."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Mapping, Protocol
+from typing import Any, Callable, Mapping, Protocol
 
 
 @dataclass(frozen=True)
@@ -79,3 +79,40 @@ class Notifier(Protocol):
         color: str = "blue",
     ) -> dict[str, Any]:
         ...
+
+
+class MergeDetector(Protocol):
+    """Slot 7: Detects whether a branch or commit has been merged into the target base branch."""
+
+    name: str
+
+    def is_merged(
+        self,
+        *,
+        service: str,
+        branch: str,
+        commit_sha: str,
+        base_branch: str = "main",
+        worktree_dir: str = "",
+    ) -> dict[str, Any]:
+        ...
+
+
+class ContainerHook(Protocol):
+    """Slot 8: Mutates container arguments or environment before runtime execution."""
+
+    name: str
+
+    def before_run(
+        self,
+        *,
+        service: str,
+        tag: str,
+        node: Any,
+        cmd: list[str],
+        env_vars: dict[str, str],
+    ) -> None:
+        ...
+
+
+ExtRouteHandler = Callable[[str, str, dict[str, list[str]], Any, Identity, Any], tuple[int, dict[str, Any]]]

@@ -200,6 +200,23 @@ TOOLS: list[dict[str, Any]] = [
         "description": "Fetch live dynamic service-to-lane route table for downstream fallback routers (read-only).",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
+    {
+        "name": "lane_job_log",
+        "description": "Read persistent build/startup log lines for a deployment job ID (read-only).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job_id": {"type": "string"},
+                "lines": {"type": "integer", "minimum": 1, "maximum": 2000},
+            },
+            "required": ["job_id"],
+        },
+    },
+    {
+        "name": "lane_plugins",
+        "description": "List built-in workbench plugins, dynamic extension modules, and custom builders (read-only).",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
 ]
 
 
@@ -304,6 +321,12 @@ def dispatch_tool(name: str, args: dict[str, Any] | None) -> dict[str, Any]:
         return api_call(base, tok, "GET", f"/api/v1/nodes{q}")
     if name == "lane_routes":
         return api_call(base, tok, "GET", "/api/v1/routes")
+    if name == "lane_job_log":
+        jid = urllib.parse.quote(str(p["job_id"]))
+        lines = int(p.get("lines") or 200)
+        return api_call(base, tok, "GET", f"/api/v1/jobs/{jid}/log?lines={lines}")
+    if name == "lane_plugins":
+        return api_call(base, tok, "GET", "/api/v1/plugins")
 
     raise ValueError(f"Unknown tool: {name}")
 

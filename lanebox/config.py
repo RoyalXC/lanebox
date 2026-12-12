@@ -38,6 +38,9 @@ class SecurityConfig:
     admin_token_env: str = "LANEBOX_ADMIN_TOKEN"
     enable_local_ca: bool = True
     trusted_internal_cidrs: tuple[str, ...] = ()
+    forward_auth_user_header: str = "X-Forwarded-User"
+    forward_auth_role_header: str = "X-Forwarded-Role"
+    forward_auth_admin_users: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -54,6 +57,12 @@ class ClusterConfig:
     sql_change_patterns: tuple[str, ...] = ("\\.sql$", "/db/migration/", "liquibase", "flyway")
     nodes: tuple[ClusterNodeConfig, ...] = ()
     auto_teardown_merged: bool = False
+    dns_servers: tuple[str, ...] = ()
+    extra_hosts: tuple[str, ...] = ()
+    merged_grace_minutes: int = 0
+    artifact_max_per_service: int = 6
+    artifact_max_total_mb: int = 3072
+    nacos_verify_soak_sec: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -69,6 +78,8 @@ class BackendServiceConfig:
     docker_image: str = "eclipse-temurin:17-jre-alpine"
     network_mode: str = "bridge"
     env: tuple[tuple[str, str], ...] = ()
+    volumes: tuple[str, ...] = ()
+    fast_patch: bool = False
 
 
 @dataclass(frozen=True)
@@ -101,6 +112,14 @@ class NotificationsConfig:
 
 
 @dataclass(frozen=True)
+class PluginsConfig:
+    modules: tuple[str, ...] = ()
+    extra_head_scripts: tuple[str, ...] = ()
+    extra_body_scripts: tuple[str, ...] = ()
+    extra_nginx_includes: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class LaneBoxConfig:
     project: ProjectConfig
     routing: RoutingConfig
@@ -110,6 +129,7 @@ class LaneBoxConfig:
     frontend_services: dict[str, FrontendServiceConfig] = field(default_factory=dict)
     adapters: dict[str, dict[str, Any]] = field(default_factory=dict)
     notifications: NotificationsConfig = field(default_factory=NotificationsConfig)
+    plugins: PluginsConfig = field(default_factory=PluginsConfig)
 
 
 def _as_dict(val: Any, ctx: str) -> dict[str, Any]:
@@ -162,7 +182,7 @@ def validate_config_dict(raw: dict[str, Any]) -> LaneBoxConfig:
 
     sec_raw = _as_dict(raw.get("security"), "security")
     auth_mode = str(sec_raw.get("auth_mode") or "local_token").strip()
-    if auth_mode not in {"local_token", "header_proxy", "oidc"}:
+    if auth_mode not in {"local_token", "forward_auth", "hybrid", "header_proxy", "oidc"}:
         raise ValueError(f"unsupported security.auth_mode: {auth_mode!r}")
     cidrs_raw = _as_str_list(sec_raw.get("trusted_internal_cidrs"), ())
     for cidr in cidrs_raw:
@@ -170,11 +190,19 @@ def validate_config_dict(raw: dict[str, Any]) -> LaneBoxConfig:
             ipaddress.ip_network(cidr, strict=False)
         except ValueError as exc:
             raise ValueError(f"invalid security.trusted_internal_cidrs entry {cidr!r}: {exc}") from exc
+    fa_user_hdr = str(sec_raw.get("forward_auth_user_header") or "X-Forwarded-User").strip()
+    fa_role_hdr = str(sec_raw.get("forward_auth_role_header") or "X-Forwarded-Role").strip()
+    for hdr_val, hdr_ctx in ((fa_user_hdr, "forward_auth_user_header"), (fa_role_hdr, "forward_auth_role_header")):
+        if not HEADER_NAME_RE.fullmatch(hdr_val):
+            raise ValueError(f"invalid security.{hdr_ctx}: {hdr_val!r}")
     security = SecurityConfig(
         auth_mode=auth_mode,
         admin_token_env=str(sec_raw.get("admin_token_env") or "LANEBOX_ADMIN_TOKEN").strip(),
         enable_local_ca=bool(sec_raw.get("enable_local_ca", True)),
         trusted_internal_cidrs=cidrs_raw,
+        forward_auth_user_header=fa_user_hdr,
+        forward_auth_role_header=fa_role_hdr,
+        forward_auth_admin_users=_as_str_list(sec_raw.get("forward_auth_admin_users"), ()),
     )
 
     cl_raw = _as_dict(raw.get("cluster"), "cluster")
@@ -187,6 +215,38 @@ def validate_config_dict(raw: dict[str, Any]) -> LaneBoxConfig:
     )
     for pat in patterns:
         re.compile(pat)
+
+    dns_servers = _as_str_list(cl_raw.get("dns_servers"), ())
+    for dns_ip in dns_servers:
+        try:
+            ipaddress.ip_address(dns_ip)
+        except ValueError as exc:
+            raise ValueError(f"invalid cluster.dns_servers entry {dns_ip!r}: {exc}") from exc
+
+    extra_hosts = _as_str_list(cl_raw.get("extra_hosts"), ())
+    for eh in extra_hosts:
+        if any(ch.isspace() for ch in eh) or ":" not in eh:
+            raise ValueError(f"invalid cluster.extra_hosts entry {eh!r}: expected '<host>:<ip>'")
+        host_part, ip_part = eh.rsplit(":", 1)
+        if not host_part or any(c in host_part for c in ("/", "\\", "'", '"')):
+            raise ValueError(f"invalid cluster.extra_hosts hostname {host_part!r}")
+        try:
+            ipaddress.ip_address(ip_part)
+        except ValueError as exc:
+            raise ValueError(f"invalid cluster.extra_hosts IP in {eh!r}: {exc}") from exc
+
+    merged_grace_minutes = int(cl_raw.get("merged_grace_minutes", 0))
+    if merged_grace_minutes < 0:
+        raise ValueError("cluster.merged_grace_minutes must be >= 0")
+    artifact_max_per_service = int(cl_raw.get("artifact_max_per_service", 6))
+    if artifact_max_per_service < 1:
+        raise ValueError("cluster.artifact_max_per_service must be >= 1")
+    artifact_max_total_mb = int(cl_raw.get("artifact_max_total_mb", 3072))
+    if artifact_max_total_mb < 64:
+        raise ValueError("cluster.artifact_max_total_mb must be >= 64")
+    nacos_verify_soak_sec = float(cl_raw.get("nacos_verify_soak_sec", 0.0))
+    if nacos_verify_soak_sec < 0.0:
+        raise ValueError("cluster.nacos_verify_soak_sec must be >= 0")
 
     nodes_out: list[ClusterNodeConfig] = []
     for n_raw in cl_raw.get("nodes") or []:
@@ -207,6 +267,12 @@ def validate_config_dict(raw: dict[str, Any]) -> LaneBoxConfig:
         sql_change_patterns=patterns,
         nodes=tuple(nodes_out),
         auto_teardown_merged=bool(cl_raw.get("auto_teardown_merged", False)),
+        dns_servers=dns_servers,
+        extra_hosts=extra_hosts,
+        merged_grace_minutes=merged_grace_minutes,
+        artifact_max_per_service=artifact_max_per_service,
+        artifact_max_total_mb=artifact_max_total_mb,
+        nacos_verify_soak_sec=nacos_verify_soak_sec,
     )
 
     svcs_raw = _as_dict(raw.get("services"), "services")
@@ -237,6 +303,17 @@ def validate_config_dict(raw: dict[str, Any]) -> LaneBoxConfig:
             if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", ks):
                 raise ValueError(f"invalid env key {ks!r} for {svc_name}")
             env_pairs.append((ks, str(ev if ev is not None else "")))
+        vols_raw = _as_str_list(sd.get("volumes"), ())
+        for vol in vols_raw:
+            if any(ch.isspace() for ch in vol):
+                raise ValueError(f"invalid volume spec {vol!r} for {svc_name}: whitespace not allowed")
+            parts = vol.split(":")
+            if len(parts) not in (2, 3) or not parts[0] or not parts[1]:
+                raise ValueError(f"invalid volume spec {vol!r} for {svc_name}: expected '<src>:<dst>[:ro|rw]'")
+            if not parts[1].startswith("/") or ".." in parts[1].split("/"):
+                raise ValueError(f"invalid volume container path {parts[1]!r} for {svc_name}")
+            if len(parts) == 3 and parts[2] not in {"ro", "rw"}:
+                raise ValueError(f"invalid volume mode {parts[2]!r} for {svc_name}: expected 'ro' or 'rw'")
         be_map[svc_name] = BackendServiceConfig(
             name=svc_name,
             repo_url=str(sd.get("repo_url") or "").strip(),
@@ -249,6 +326,8 @@ def validate_config_dict(raw: dict[str, Any]) -> LaneBoxConfig:
             docker_image=dimg,
             network_mode=nmode,
             env=tuple(env_pairs),
+            volumes=vols_raw,
+            fast_patch=bool(sd.get("fast_patch", False)),
         )
 
     fe_map: dict[str, FrontendServiceConfig] = {}
@@ -292,6 +371,28 @@ def validate_config_dict(raw: dict[str, Any]) -> LaneBoxConfig:
         providers=tuple(providers_out),
     )
 
+    pl_raw = _as_dict(raw.get("plugins"), "plugins")
+    pl_modules = _as_str_list(pl_raw.get("modules"), ())
+    for mod_name in pl_modules:
+        if not all(part.isidentifier() for part in mod_name.split(".")):
+            raise ValueError(f"invalid plugins.modules entry: {mod_name!r}")
+    pl_head = _as_str_list(pl_raw.get("extra_head_scripts"), ())
+    pl_body = _as_str_list(pl_raw.get("extra_body_scripts"), ())
+    pl_inc = _as_str_list(pl_raw.get("extra_nginx_includes"), ())
+    for s_val, ctx_k in (
+        *[(x, "extra_head_scripts") for x in pl_head],
+        *[(x, "extra_body_scripts") for x in pl_body],
+        *[(x, "extra_nginx_includes") for x in pl_inc],
+    ):
+        if any(ch.isspace() or ch in "'\"<>;\r\n" for ch in s_val):
+            raise ValueError(f"unsafe characters in plugins.{ctx_k}: {s_val!r}")
+    plugins_cfg = PluginsConfig(
+        modules=pl_modules,
+        extra_head_scripts=pl_head,
+        extra_body_scripts=pl_body,
+        extra_nginx_includes=pl_inc,
+    )
+
     return LaneBoxConfig(
         project=project,
         routing=routing,
@@ -301,6 +402,7 @@ def validate_config_dict(raw: dict[str, Any]) -> LaneBoxConfig:
         frontend_services=fe_map,
         adapters=adapters_out,
         notifications=notifications,
+        plugins=plugins_cfg,
     )
 
 

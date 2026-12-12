@@ -45,12 +45,14 @@ class DockerRuntimeDriver:
         store: SQLiteStore,
         *,
         container_prefix: str = "lanebox",
+        container_hooks: list[Any] | None = None,
         runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     ) -> None:
         self.cfg = cfg
         self.instances = instances
         self.store = store
         self.container_prefix = container_prefix
+        self.container_hooks = list(container_hooks or [])
         self._runner = runner
 
     def container_name(self, service: str, tag: str) -> str:
@@ -275,6 +277,9 @@ class DockerRuntimeDriver:
         java_opts_extra: list[str] | None = None,
         image: str = "eclipse-temurin:17-jre-alpine",
         network_mode: str = "bridge",
+        dns_servers: tuple[str, ...] | list[str] = (),
+        extra_hosts: tuple[str, ...] | list[str] = (),
+        volumes: tuple[str, ...] | list[str] = (),
         health_path: str = "/actuator/health",
         health_timeout: int = 30,
     ) -> tuple[bool, dict[str, Any]]:
@@ -349,7 +354,21 @@ class DockerRuntimeDriver:
             )
         is_jar = art.suffix.lower() == ".jar"
         container_art = "/app/app.jar" if is_jar else "/app/service-bin"
+        for dns in dns_servers:
+            s_dns = str(dns or "").strip()
+            if s_dns:
+                cmd.extend(["--dns", s_dns])
+        for eh in extra_hosts:
+            s_eh = str(eh or "").strip()
+            if s_eh:
+                cmd.extend(["--add-host", s_eh])
         cmd.extend(["-v", f"{mount_src}:{container_art}:ro"])
+        for vol in volumes:
+            s_vol = str(vol or "").strip()
+            if s_vol:
+                cmd.extend(["-v", s_vol])
+        for hook in self.container_hooks:
+            hook.before_run(service=service, tag=tag, node=node, cmd=cmd, env_vars=merged_env)
         for ek, ev in sorted(merged_env.items()):
             cmd.extend(["-e", f"{ek}={ev}"])
         if is_jar:

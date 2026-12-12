@@ -1,0 +1,622 @@
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+import http.server
+import importlib.util
+import json
+import os
+from pathlib import Path
+import socketserver
+import subprocess
+import sys
+import tempfile
+import threading
+from types import SimpleNamespace
+import unittest
+import urllib.error
+import urllib.request
+from unittest.mock import patch
+import zipfile
+
+from cli import lanectl
+from lanebox.api.server import create_http_server
+from lanebox.app import build_context
+from lanebox.auth import CompositeAuthProvider, ForwardAuthProvider, LocalTokenAuthProvider
+from lanebox.config import load_config, validate_config_dict
+from lanebox.core.artifact_gc import prune_artifacts
+from lanebox.core.deploy_pipeline import DeployPipeline
+from lanebox.core.deploy_worker import DeployWorker
+from lanebox.core.monitor import LaneMonitor
+from lanebox.core.runtime_driver import DockerRuntimeDriver
+from lanebox.core.scheduler import NodeScheduler
+from lanebox.plugins.builders.fast_patch import (
+    FastPatchBuildRunner,
+    analyze_fast_patch_eligibility,
+    patch_spring_boot_jar,
+)
+from lanebox.plugins.registries.nacos import NacosRegistryAdapter
+from lanebox.plugins.vcs import GitHubMergeDetector, GitLabMergeDetector
+from lanebox.store.sqlite_store import SQLiteStore
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+class _Srv(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def _load_module(name: str, file_path: Path):
+    spec = importlib.util.spec_from_file_location(name, str(file_path))
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class M7EnterprisePluginTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="lanebox-m7-")
+        self.root = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_dynamic_plugin_modules_ext_routes_and_cli_plugins(self) -> None:
+        plug_file = self.root / "tmp_m7_enterprise_pack.py"
+        plug_file.write_text(
+            """
+from lanebox.plugins.base import Identity
+
+class CustomHeaderAuth:
+    def authenticate(self, headers, *, client_ip: str = ""):
+        u = (headers.get("X-Custom-User") or headers.get("x-custom-user") or "").strip()
+        if not u:
+            return None
+        return Identity(user_id=u, operator=u, role="member", auth_source="custom_plugin")
+
+class CustomPackBuilder:
+    name = "custom_pack_builder"
+    def __init__(self, *, build_args: str = "", runner=None):
+        self.build_args = build_args
+    def build(self, *, service: str, branch: str, workspace_dir: str, force_clean: bool = False):
+        return {"ok": True, "builder": self.name, "artifact_path": workspace_dir + "/out.jar"}
+
+class LabelHook:
+    name = "label-hook"
+    def before_run(self, *, service, tag, node, cmd, env_vars):
+        cmd.extend(["--label", f"pack.lane={tag}"])
+        env_vars["PACK_HOOK"] = "enabled"
+
+class DemoWorkbench:
+    plugin_id = "demo_wb"
+    def describe(self):
+        return {"plugin_id": "demo_wb", "name": "Demo WB", "enabled": "true"}
+
+def _handle_ext(method, subpath, qs, body, ident, ctx):
+    return 200, {"ok": True, "method": method, "subpath": subpath, "qs": qs, "body": body, "user": ident.operator}
+
+def register_lanebox_plugin(registry, cfg):
+    registry.register_auth_provider(CustomHeaderAuth())
+    registry.register_builder("custom_pack_builder", CustomPackBuilder)
+    registry.register_container_hook(LabelHook())
+    registry.register_workbench_plugin(DemoWorkbench())
+    registry.register_ext_route("demo", _handle_ext)
+""",
+            encoding="utf-8",
+        )
+
+        cfg_yaml = self.root / "plugin-lanebox.yaml"
+        cfg_yaml.write_text(
+            """
+project:
+  name: ext-demo
+  base_domain: ext.example.test
+  upstream_gateway: http://127.0.0.1:8080
+plugins:
+  modules:
+    - tmp_m7_enterprise_pack
+services:
+  backend:
+    order-service:
+      repo_url: https://github.com/example-org/order-service.git
+      builder: custom_pack_builder
+      volumes:
+        - /host/cfg:/app/cfg:ro
+""",
+            encoding="utf-8",
+        )
+        sys.path.insert(0, str(self.root))
+        try:
+            ctx = build_context(cfg_yaml, self.root / "ctx-data")
+            self.assertEqual(ctx.plugin_registry.loaded_modules, ["tmp_m7_enterprise_pack"])
+            self.assertIn("custom_pack_builder", ctx.plugin_registry.builders)
+            self.assertEqual(len(ctx.plugin_registry.container_hooks), 1)
+
+            httpd = create_http_server(ctx, host="127.0.0.1", port=0)
+            api_port = httpd.server_address[1]
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            base = f"http://127.0.0.1:{api_port}"
+            try:
+                req_get = urllib.request.Request(
+                    f"{base}/api/v1/ext/demo/hello?foo=bar",
+                    headers={"X-Custom-User": "ext-alice"},
+                )
+                with urllib.request.urlopen(req_get, timeout=5) as r:
+                    d_get = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(d_get["user"], "ext-alice")
+                self.assertEqual(d_get["subpath"], "/hello")
+                self.assertEqual(d_get["qs"]["foo"], ["bar"])
+
+                req_post = urllib.request.Request(
+                    f"{base}/api/v1/ext/demo/submit",
+                    data=json.dumps({"action": "sync"}).encode("utf-8"),
+                    headers={"X-Custom-User": "ext-alice", "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_post, timeout=5) as rp:
+                    d_post = json.loads(rp.read().decode("utf-8"))
+                self.assertEqual(d_post["method"], "POST")
+                self.assertEqual(d_post["body"]["action"], "sync")
+
+                # Missing extension -> 404
+                with self.assertRaises(urllib.error.HTTPError) as cm_nf:
+                    urllib.request.urlopen(
+                        urllib.request.Request(f"{base}/api/v1/ext/missing/ping", headers={"X-Custom-User": "ext-alice"}),
+                        timeout=5,
+                    )
+                self.assertEqual(cm_nf.exception.code, 404)
+
+                # GET /api/v1/plugins & CLI plugins
+                with urllib.request.urlopen(
+                    urllib.request.Request(f"{base}/api/v1/plugins", headers={"X-Custom-User": "ext-alice"}),
+                    timeout=5,
+                ) as rpl:
+                    pl_data = json.loads(rpl.read().decode("utf-8"))
+                pids = {p["plugin_id"] for p in pl_data["plugins"]}
+                self.assertIn("demo_wb", pids)
+                self.assertIn("builder:custom_pack_builder", pids)
+                self.assertEqual(pl_data["loaded_modules"], ["tmp_m7_enterprise_pack"])
+
+                with patch.dict(os.environ, {"LANEBOX_ADMIN_TOKEN": "adm-tok", "LANEBOX_URL": base, "LANEBOX_TOKEN": "adm-tok"}, clear=False):
+                    self.assertEqual(lanectl.main(["plugins", "--json"]), 0)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+        finally:
+            if str(self.root) in sys.path:
+                sys.path.remove(str(self.root))
+            sys.modules.pop("tmp_m7_enterprise_pack", None)
+
+    def test_forward_auth_provider_and_composite_chain(self) -> None:
+        store = SQLiteStore(self.root / "auth.db")
+        fa = ForwardAuthProvider(
+            trusted_cidrs=("10.20.0.0/16",),
+            user_header="X-Forwarded-User",
+            role_header="X-Forwarded-Role",
+            admin_users=("platform-lead",),
+        )
+        comp = CompositeAuthProvider([fa, LocalTokenAuthProvider(store, admin_token_env="TEST_FA_ADM")])
+
+        # Loopback trusted
+        id_loop = comp.authenticate({"X-Forwarded-User": "bob"}, client_ip="127.0.0.1")
+        self.assertIsNotNone(id_loop)
+        assert id_loop is not None
+        self.assertEqual(id_loop.operator, "bob")
+        self.assertEqual(id_loop.role, "member")
+        self.assertEqual(id_loop.auth_source, "forward_auth")
+
+        # Trusted CIDR + admin user promotion
+        id_cidr = comp.authenticate({"X-Forwarded-User": "platform-lead"}, client_ip="10.20.30.40")
+        self.assertIsNotNone(id_cidr)
+        assert id_cidr is not None
+        self.assertEqual(id_cidr.role, "admin")
+
+        # Untrusted IP rejected for Forward-Auth
+        self.assertIsNone(comp.authenticate({"X-Forwarded-User": "bob"}, client_ip="203.0.113.9"))
+
+        # Falls back to Bearer token when untrusted Forward-Auth IP sends Bearer token
+        with patch.dict(os.environ, {"TEST_FA_ADM": "adm-secret"}, clear=False):
+            id_tok = comp.authenticate({"Authorization": "Bearer adm-secret", "X-Forwarded-User": "spoof"}, client_ip="203.0.113.9")
+            self.assertIsNotNone(id_tok)
+            assert id_tok is not None
+            self.assertEqual(id_tok.auth_source, "admin_token")
+
+    def test_fast_patch_eligibility_jar_zip_stored_and_runner(self) -> None:
+        self.assertTrue(analyze_fast_patch_eligibility(["order-app/src/main/java/com/acme/OrderController.java"])[0])
+        self.assertFalse(analyze_fast_patch_eligibility(["README.md", "docs/design.md"])[0])
+        self.assertFalse(analyze_fast_patch_eligibility(["pom.xml"])[0])
+        self.assertFalse(analyze_fast_patch_eligibility(["order-api/src/main/java/com/acme/OrderApi.java"])[0])
+        self.assertFalse(analyze_fast_patch_eligibility(["src/main/java/com/acme/dto/OrderDTO.java"])[0])
+        self.assertFalse(analyze_fast_patch_eligibility(["db/migration/V2__x.sql"])[0])
+
+        # Verify patch_spring_boot_jar preserves ZIP_STORED on BOOT-INF/lib/
+        base_jar = self.root / "base.jar"
+        with zipfile.ZipFile(base_jar, "w") as zf:
+            zf.writestr("BOOT-INF/lib/spring-core.jar", b"nested-jar-bytes", compress_type=zipfile.ZIP_STORED)
+            zf.writestr("BOOT-INF/classes/com/acme/Demo.class", b"old-class", compress_type=zipfile.ZIP_DEFLATED)
+
+        cls_dir = self.root / "ws" / "target" / "classes"
+        (cls_dir / "com" / "acme").mkdir(parents=True)
+        (cls_dir / "com" / "acme" / "Demo.class").write_bytes(b"new-class")
+        (cls_dir / "com" / "acme" / "Added.class").write_bytes(b"added-class")
+
+        out_jar = self.root / "patched.jar"
+        res_patch = patch_spring_boot_jar(base_jar, [cls_dir], out_jar)
+        self.assertEqual(res_patch["patched_files"], 2)
+        with zipfile.ZipFile(out_jar, "r") as zout:
+            self.assertEqual(zout.getinfo("BOOT-INF/lib/spring-core.jar").compress_type, zipfile.ZIP_STORED)
+            self.assertEqual(zout.read("BOOT-INF/lib/spring-core.jar"), b"nested-jar-bytes")
+            self.assertEqual(zout.read("BOOT-INF/classes/com/acme/Demo.class"), b"new-class")
+            self.assertEqual(zout.read("BOOT-INF/classes/com/acme/Added.class"), b"added-class")
+
+        # Runner fast patch + full fallback
+        ran_cmds: list[list[str]] = []
+
+        def _fake_mvn(cmd, **kw):
+            ran_cmds.append(list(cmd))
+            if "package" in cmd:
+                tdir = Path(kw["cwd"]) / "target"
+                tdir.mkdir(parents=True, exist_ok=True)
+                with zipfile.ZipFile(tdir / "app-full.jar", "w") as zf:
+                    zf.writestr("BOOT-INF/lib/a.jar", b"lib", compress_type=zipfile.ZIP_STORED)
+            return SimpleNamespace(returncode=0, stdout="OK", stderr="")
+
+        runner = FastPatchBuildRunner(runner=_fake_mvn)
+        fp_ok = runner.build(
+            service="order-service",
+            branch="feat/fp",
+            workspace_dir=str(self.root / "ws"),
+            tag="feat-fp",
+            base_jar=base_jar,
+            output_jar=self.root / "out-fp.jar",
+            changed_files=["src/main/java/com/acme/Controller.java"],
+        )
+        self.assertTrue(fp_ok["ok"])
+        self.assertEqual(fp_ok["mode"], "fast_patch")
+        self.assertIn("compile", ran_cmds[-1])
+
+        fp_fb = runner.build(
+            service="order-service",
+            branch="feat/fp",
+            workspace_dir=str(self.root / "ws"),
+            tag="feat-fp",
+            base_jar=base_jar,
+            changed_files=["src/main/java/com/acme/dto/ItemDTO.java"],
+        )
+        self.assertTrue(fp_fb["ok"])
+        self.assertEqual(fp_fb["mode"], "full_fallback")
+        self.assertIn("package", ran_cmds[-1])
+
+    def test_vcs_merge_detectors_and_grace_period_monitor(self) -> None:
+        now = datetime(2026, 12, 13, 12, 0, 0, tzinfo=timezone.utc)
+        recent_iso = (now - timedelta(minutes=5)).isoformat()
+        old_iso = (now - timedelta(minutes=45)).isoformat()
+        current_merged_at = [recent_iso]
+
+        class _VcsHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args) -> None:  # noqa: A002
+                return
+
+            def do_GET(self) -> None:  # noqa: N802
+                if "/merge_requests" in self.path:
+                    body = [{"source_branch": "feat/mr", "merged_at": current_merged_at[0]}]
+                elif "/pulls" in self.path:
+                    body = [{"head": {"ref": "feat/mr"}, "merged_at": current_merged_at[0]}]
+                else:
+                    body = []
+                raw = json.dumps(body).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        srv = _Srv(("127.0.0.1", 0), _VcsHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        try:
+            gl = GitLabMergeDetector(f"{base}/api/v4", {"auth-service": "grp/auth"})
+            gh = GitHubMergeDetector({"auth-service": "org/auth"}, api_url=base)
+            r_gl = gl.is_merged(service="auth-service", branch="feat/mr", commit_sha="abc")
+            r_gh = gh.is_merged(service="auth-service", branch="feat/mr", commit_sha="abc")
+            self.assertTrue(r_gl["merged"])
+            self.assertTrue(r_gh["merged"])
+
+            cfg = validate_config_dict(
+                {
+                    "project": {"base_domain": "v4.example.test"},
+                    "cluster": {"auto_teardown_merged": True, "merged_grace_minutes": 30},
+                    "services": {"backend": {"auth-service": {"repo_url": "https://github.com/example-org/auth.git"}}},
+                }
+            )
+            ctx = build_context(REPO_ROOT / "lanebox.example.yaml", self.root / "grace-data")
+            ctx.instances.update(
+                lambda d: d["backend"].__setitem__(
+                    "auth-service:feat-mr",
+                    {
+                        "service": "auth-service",
+                        "tag": "feat-mr",
+                        "branch": "feat/mr",
+                        "commit": "abc123",
+                        "node_id": "node-1",
+                        "container_status": "Up 5m",
+                        "expires_at": "2099-01-01T00:00:00+00:00",
+                    },
+                )
+            )
+            runtime = DockerRuntimeDriver(
+                cfg,
+                ctx.instances,
+                ctx.store,
+                runner=lambda cmd, **_kw: SimpleNamespace(
+                    returncode=0,
+                    stdout="running|false|0" if "inspect" in cmd else "",
+                    stderr="",
+                ),
+            )
+            mon = LaneMonitor(
+                cfg,
+                ctx.store,
+                ctx.instances,
+                runtime,
+                NodeScheduler(cfg),
+                merge_detectors=[gl],
+                work_dir=self.root / "ws-mon",
+            )
+            # First sweep within 30m grace window: defer teardown
+            res1 = mon.run_once(auto_reap=True, now=now)
+            self.assertNotIn("auth-service:feat-mr", res1["reaped"])
+            self.assertIn("auth-service:feat-mr", ctx.instances.read()["backend"])
+
+            # After grace window: tear down
+            current_merged_at[0] = old_iso
+            res2 = mon.run_once(auto_reap=True, now=now)
+            self.assertIn("auth-service:feat-mr", res2["reaped"])
+            self.assertNotIn("auth-service:feat-mr", ctx.instances.read()["backend"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_artifact_gc_nacos_soak_and_runtime_hooks(self) -> None:
+        # 1. prune_artifacts protects active paths
+        art_root = self.root / "artifacts"
+        svc_dir = art_root / "order-service"
+        svc_dir.mkdir(parents=True)
+        a1 = svc_dir / "a1.jar"
+        a2 = svc_dir / "a2.jar"
+        a3 = svc_dir / "a3.jar"
+        for idx, p in enumerate((a1, a2, a3), start=1):
+            p.write_bytes(b"x" * 2048)
+            os.utime(p, (1000 + idx * 10, 1000 + idx * 10))
+        gc_res = prune_artifacts(art_root, active_paths=[a1], max_per_service=1, max_total_mb=100)
+        self.assertTrue(a1.exists())
+        self.assertTrue(a3.exists())
+        self.assertFalse(a2.exists())
+        self.assertIn(str(a2.resolve()), gc_res["removed"])
+
+        # 2. Nacos readiness check
+        class _NacosHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args) -> None:  # noqa: A002
+                return
+
+            def do_GET(self) -> None:  # noqa: N802
+                raw = json.dumps(
+                    {
+                        "hosts": [
+                            {
+                                "ip": "127.0.0.1",
+                                "port": 18100,
+                                "healthy": True,
+                                "enabled": True,
+                                "metadata": {"lane": "feat-nacos"},
+                            }
+                        ]
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        nsrv = _Srv(("127.0.0.1", 0), _NacosHandler)
+        threading.Thread(target=nsrv.serve_forever, daemon=True).start()
+        try:
+            nacos = NacosRegistryAdapter(server_addr=f"http://127.0.0.1:{nsrv.server_address[1]}", namespace="test")
+            ok_n, msg_n = nacos.wait_instance_ready(
+                service="order-service",
+                ip="127.0.0.1",
+                port=18100,
+                tag="feat-nacos",
+                timeout_sec=2.0,
+                soak_sec=0.05,
+            )
+            self.assertTrue(ok_n, msg_n)
+        finally:
+            nsrv.shutdown()
+            nsrv.server_close()
+
+        # 3. Runtime driver --dns, --add-host, -v volumes, and ContainerHook
+        cfg = load_config(REPO_ROOT / "lanebox.example.yaml")
+        ctx = build_context(REPO_ROOT / "lanebox.example.yaml", self.root / "rt-data")
+        jar = self.root / "rt.jar"
+        jar.write_bytes(b"jar")
+        cmds: list[list[str]] = []
+
+        class _Hook:
+            name = "test-hook"
+
+            def before_run(self, *, service, tag, node, cmd, env_vars):
+                cmd.extend(["--label", f"lane={tag}"])
+                env_vars["CUSTOM_HOOK_ENV"] = "yes"
+
+        rt = DockerRuntimeDriver(
+            cfg,
+            ctx.instances,
+            ctx.store,
+            container_hooks=[_Hook()],
+            runner=lambda c, **_kw: cmds.append(list(c)) or SimpleNamespace(returncode=0, stdout="", stderr=""),
+        )
+        ok_r, _ = rt.deploy_backend_container(
+            service="order-service",
+            tag="feat-rt",
+            node=cfg.cluster.nodes[0],
+            artifact_path=jar,
+            host_port=18105,
+            dns_servers=["127.0.0.1"],
+            extra_hosts=["db.internal:10.0.0.5"],
+            volumes=["/srv/cfg:/app/cfg:ro"],
+            health_timeout=0,
+        )
+        self.assertTrue(ok_r)
+        run_cmd = next(c for c in cmds if c[:2] == ["docker", "run"])
+        joined = " ".join(run_cmd)
+        self.assertIn("--dns 127.0.0.1", joined)
+        self.assertIn("--add-host db.internal:10.0.0.5", joined)
+        self.assertIn("-v /srv/cfg:/app/cfg:ro", joined)
+        self.assertIn("--label lane=feat-rt", joined)
+        self.assertIn("-e CUSTOM_HOOK_ENV=yes", joined)
+
+    def test_job_logs_sse_streams_gc_api_mq_bridge_and_nginx_ext(self) -> None:
+        # Mock RocketMQ HTTP bridge
+        class _MqBridgeHandler(http.server.BaseHTTPRequestHandler):
+            seen_replays: list[dict] = []
+
+            def log_message(self, format: str, *args) -> None:  # noqa: A002
+                return
+
+            def do_GET(self) -> None:  # noqa: N802
+                raw = json.dumps({"topics": ["ORDER_EVENT_TOPIC"]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_POST(self) -> None:  # noqa: N802
+                n = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
+                if self.path.endswith("/replay"):
+                    self.__class__.seen_replays.append(body)
+                    resp = {"msg_id": "new-msg-1", "status": "SENT"}
+                else:
+                    resp = {"messages": [{"msg_id": "m1", "topic": body.get("topic"), "body": "{}"}]}
+                raw = json.dumps(resp).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        mq_srv = _Srv(("127.0.0.1", 0), _MqBridgeHandler)
+        threading.Thread(target=mq_srv.serve_forever, daemon=True).start()
+        mq_port = mq_srv.server_address[1]
+
+        ctx = build_context(REPO_ROOT / "lanebox.example.yaml", self.root / "sse-data")
+        ctx.cfg.adapters["rocketmq"] = {"enabled": True, "replay_api_url": f"http://127.0.0.1:{mq_port}"}
+
+        # Disabled pipeline execution or quick synthetic job + persistent job log + log file
+        assert ctx.pipeline is not None and ctx.job_logs_dir is not None and ctx.artifacts_root is not None
+        ctx.pipeline._worker_fn = None
+        _, sub = ctx.pipeline.submit(kind="backend", service="order-service", branch="feat/sse", operator="alice")
+        jid = sub["job"]["job_id"]
+        ctx.store.upsert_job(jid, status="succeeded", stage="done")
+        ctx.job_logs_dir.mkdir(parents=True, exist_ok=True)
+        (ctx.job_logs_dir / f"{jid}.log").write_text("[2026-12-13] stage=done Authorization: Bearer secret123456\n", encoding="utf-8")
+
+        app_log = self.root / "app.log"
+        app_log.write_text("INFO startup complete\n", encoding="utf-8")
+        ctx.instances.update(
+            lambda d: d["backend"].__setitem__(
+                "order-service:feat-sse",
+                {"service": "order-service", "tag": "feat-sse", "node_id": "node-1", "log_file": str(app_log)},
+            )
+        )
+
+        # Create dummy artifact to test GC API
+        stale_dir = ctx.artifacts_root / "order-service"
+        stale_dir.mkdir(parents=True, exist_ok=True)
+        for i in range(8):
+            f = stale_dir / f"old-{i}.jar"
+            f.write_bytes(b"z" * 1024)
+            os.utime(f, (2000 + i, 2000 + i))
+
+        httpd = create_http_server(ctx, host="127.0.0.1", port=0)
+        port = httpd.server_address[1]
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{port}"
+        tok = "m7-adm"
+        try:
+            with patch.dict(os.environ, {"LANEBOX_ADMIN_TOKEN": tok, "LANEBOX_URL": base, "LANEBOX_TOKEN": tok}, clear=False):
+                # 1. Job log endpoint + CLI
+                with urllib.request.urlopen(
+                    urllib.request.Request(f"{base}/api/v1/jobs/{jid}/log", headers={"Authorization": f"Bearer {tok}"}),
+                    timeout=5,
+                ) as rjl:
+                    jl_body = json.loads(rjl.read().decode("utf-8"))
+                self.assertIn("Bearer ***", jl_body["logs"])
+                self.assertNotIn("secret123456", jl_body["logs"])
+                self.assertEqual(lanectl.main(["job-log", "--job-id", jid, "--json"]), 0)
+
+                # 2. SSE job stream & container log stream
+                with urllib.request.urlopen(
+                    urllib.request.Request(f"{base}/api/v1/jobs/{jid}/stream?max_wait=3", headers={"Authorization": f"Bearer {tok}"}),
+                    timeout=5,
+                ) as rsse:
+                    self.assertIn("text/event-stream", rsse.headers.get("Content-Type", ""))
+                    sse_txt = rsse.read().decode("utf-8")
+                self.assertIn("event: log", sse_txt)
+                self.assertIn("event: done", sse_txt)
+                self.assertIn("succeeded", sse_txt)
+
+                with urllib.request.urlopen(
+                    urllib.request.Request(f"{base}/api/v1/logs/order-service/feat-sse/stream?max_wait=1", headers={"Authorization": f"Bearer {tok}"}),
+                    timeout=5,
+                ) as rls:
+                    ls_txt = rls.read().decode("utf-8")
+                self.assertIn("event: log", ls_txt)
+                self.assertIn("startup complete", ls_txt)
+                self.assertIn("event: done", ls_txt)
+
+                # 3. MQ Bridge API + audit
+                with urllib.request.urlopen(
+                    urllib.request.Request(f"{base}/api/v1/mq/topics", headers={"Authorization": f"Bearer {tok}"}),
+                    timeout=5,
+                ) as rt:
+                    self.assertEqual(json.loads(rt.read().decode("utf-8"))["topics"], ["ORDER_EVENT_TOPIC"])
+
+                req_rep = urllib.request.Request(
+                    f"{base}/api/v1/mq/replay",
+                    data=json.dumps({"topic": "ORDER_EVENT_TOPIC", "tag": "feat-sse", "msg_id": "m1", "body": "{}"}).encode("utf-8"),
+                    headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_rep, timeout=5) as rr:
+                    self.assertEqual(json.loads(rr.read().decode("utf-8"))["status"], "SENT")
+                self.assertEqual(_MqBridgeHandler.seen_replays[0]["properties"]["X-Lane-Tag"], "feat-sse")
+                self.assertTrue(any(a["action"] == "mq_replay" for a in ctx.store.list_audit(limit=20)))
+
+                # 4. GC API + CLI
+                self.assertEqual(lanectl.main(["gc", "--json"]), 0)
+                self.assertEqual(len(list(stale_dir.iterdir())), 6)
+                self.assertTrue(any(a["action"] == "artifact_gc" for a in ctx.store.list_audit(limit=20)))
+
+            # 5. Render Nginx with extra_head_scripts, extra_body_scripts & extra_nginx_includes
+            render_mod = _load_module("lanebox_render_nginx_m7", REPO_ROOT / "runtime" / "nginx" / "render_nginx.py")
+            ng = render_mod.render_nginx_config(
+                ctx.cfg,
+                extra_head_scripts=["/__ext/auth-bridge.js"],
+                extra_body_scripts=["/__ext/panel.js"],
+                extra_nginx_includes=["/etc/lanebox/extra/*.conf"],
+            )
+            self.assertIn('<script src="/__ext/auth-bridge.js"></script></head>', ng)
+            self.assertIn('<script src="/__ext/panel.js" defer></script></body>', ng)
+            self.assertIn("include /etc/lanebox/extra/*.conf;", ng)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            mq_srv.shutdown()
+            mq_srv.server_close()
