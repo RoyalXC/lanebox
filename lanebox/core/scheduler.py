@@ -99,14 +99,15 @@ class NodeScheduler:
                 pass
             return base_snap
 
-        # Local node probe: read OS free RAM + count local lanebox containers if docker daemon responds.
+        # Local node probe: read OS free RAM + count local containers matching container_prefix.
         base_snap["mem_available_mb"] = _read_local_free_mem_mb(min_mb)
+        prefix = str(self.cfg.cluster.container_prefix or "lanebox").strip() or "lanebox"
         try:
             if runtime is not None:
-                proc = runtime.run_on_node(node, ["docker", "ps", "-q", "--filter", "name=^lanebox-"], timeout=4)
+                proc = runtime.run_on_node(node, ["docker", "ps", "-q", "--filter", f"name=^{prefix}-"], timeout=4)
             else:
                 proc = subprocess.run(
-                    ["docker", "ps", "-q", "--filter", "name=^lanebox-"],
+                    ["docker", "ps", "-q", "--filter", f"name=^{prefix}-"],
                     capture_output=True,
                     text=True,
                     timeout=4,

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import importlib
 import re
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 from .base import ExtRouteHandler
 
@@ -21,6 +21,10 @@ class PluginRegistry:
         self.container_hooks: list[Any] = []
         self.workbench_plugins: list[Any] = []
         self.ext_routes: dict[str, ExtRouteHandler] = {}
+        self.http_overrides: list[tuple[Callable[[str, str], bool], Callable[[Any, str, Any], None]]] = []
+        self.http_fallbacks: list[Callable[[Any, str, Any], bool]] = []
+        self.startup_hooks: list[Callable[[Any], None]] = []
+        self.deploy_executor: Callable[[dict[str, Any], Any], dict[str, Any]] | None = None
         self.loaded_modules: list[str] = []
 
     def register_auth_provider(self, provider: Any) -> None:
@@ -58,6 +62,30 @@ class PluginRegistry:
         if not callable(handler):
             raise ValueError(f"extension route handler for {clean!r} must be callable")
         self.ext_routes[clean] = handler
+
+    def register_http_override(
+        self,
+        matcher: Callable[[str, str], bool],
+        handler: Callable[[Any, str, Any], None],
+    ) -> None:
+        if not callable(matcher) or not callable(handler):
+            raise ValueError("http_override matcher and handler must be callable")
+        self.http_overrides.append((matcher, handler))
+
+    def register_http_fallback(self, handler: Callable[[Any, str, Any], bool]) -> None:
+        if not callable(handler):
+            raise ValueError("http_fallback handler must be callable")
+        self.http_fallbacks.append(handler)
+
+    def register_startup_hook(self, fn: Callable[[Any], None]) -> None:
+        if not callable(fn):
+            raise ValueError("startup_hook must be callable")
+        self.startup_hooks.append(fn)
+
+    def register_deploy_executor(self, fn: Callable[[dict[str, Any], Any], dict[str, Any]]) -> None:
+        if not callable(fn):
+            raise ValueError("deploy_executor must be callable")
+        self.deploy_executor = fn
 
     def describe_plugins(self) -> list[dict[str, Any]]:
         """Return structured descriptors for workbench plugins and registered extension hooks."""

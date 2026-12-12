@@ -44,14 +44,14 @@ class DockerRuntimeDriver:
         instances: InstancesRepo,
         store: SQLiteStore,
         *,
-        container_prefix: str = "lanebox",
+        container_prefix: str | None = None,
         container_hooks: list[Any] | None = None,
         runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     ) -> None:
         self.cfg = cfg
         self.instances = instances
         self.store = store
-        self.container_prefix = container_prefix
+        self.container_prefix = str(container_prefix or cfg.cluster.container_prefix or "lanebox").strip() or "lanebox"
         self.container_hooks = list(container_hooks or [])
         self._runner = runner
 
@@ -93,7 +93,7 @@ class DockerRuntimeDriver:
         meta = (inst.get("backend") or {}).get(f"{service}:{tag}")
         if not isinstance(meta, dict):
             return int(HTTPStatus.NOT_FOUND), {"error": f"instance not found: {service}:{tag}"}
-        node = self._find_node(str(meta.get("node_id") or "node-1"))
+        node = self._find_node(str(meta.get("node_id") or meta.get("node") or "node-1"))
         assert node is not None
         cname = self.resolve_container_name(service, tag, meta)
         self.run_on_node(node, ["docker", "update", "--restart=no", cname], timeout=10)
@@ -119,7 +119,7 @@ class DockerRuntimeDriver:
         meta = (inst.get("backend") or {}).get(f"{service}:{tag}")
         if not isinstance(meta, dict):
             return int(HTTPStatus.NOT_FOUND), {"error": f"instance not found: {service}:{tag}"}
-        node = self._find_node(str(meta.get("node_id") or "node-1"))
+        node = self._find_node(str(meta.get("node_id") or meta.get("node") or "node-1"))
         assert node is not None
         cname = self.resolve_container_name(service, tag, meta)
         proc = self.run_on_node(node, ["docker", "start", cname], timeout=30)
@@ -152,7 +152,7 @@ class DockerRuntimeDriver:
             return err
         inst = self.instances.read()
         meta = (inst.get("backend") or {}).get(f"{service}:{tag}") or {}
-        node = self._find_node(str((meta if isinstance(meta, dict) else {}).get("node_id") or "node-1"))
+        node = self._find_node(str((meta if isinstance(meta, dict) else {}).get("node_id") or (meta if isinstance(meta, dict) else {}).get("node") or "node-1"))
         assert node is not None
         has_custom_cname = isinstance(meta, dict) and bool(str(meta.get("container_name") or "").strip()) and bool(_CONTAINER_NAME_RE.fullmatch(str(meta.get("container_name") or "").strip()))
         cname = self.resolve_container_name(service, tag, meta)
@@ -231,7 +231,7 @@ class DockerRuntimeDriver:
 
     def inspect_container_state(self, service: str, tag: str, meta: dict[str, Any] | None = None) -> dict[str, Any]:
         """Inspect container running status, OOMKilled flag, and ExitCode via docker inspect."""
-        node = self._find_node(str((meta or {}).get("node_id") or "node-1"))
+        node = self._find_node(str((meta or {}).get("node_id") or (meta or {}).get("node") or "node-1"))
         assert node is not None
         cname = self.resolve_container_name(service, tag, meta)
         try:
@@ -429,7 +429,7 @@ class DockerRuntimeDriver:
         if not isinstance(meta, dict):
             return int(HTTPStatus.NOT_FOUND), {"error": f"instance not found: {service}:{tag}"}
 
-        node = self._find_node(str(meta.get("node_id") or "node-1"))
+        node = self._find_node(str(meta.get("node_id") or meta.get("node") or "node-1"))
         assert node is not None
         cname = self.resolve_container_name(service, tag, meta)
         try:

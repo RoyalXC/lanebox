@@ -73,7 +73,7 @@ class XxlJobCoordinator:
     def _discover_port_by_pid(self, service: str, tag: str, meta: dict[str, Any], access_token: str) -> tuple[str, int]:
         if self.runtime is None or meta.get("sleeping"):
             return "", 0
-        node_id = str(meta.get("node_id") or "node-1")
+        node_id = str(meta.get("node_id") or meta.get("node") or "node-1")
         nodes = list(self.cfg.cluster.nodes) or [ClusterNodeConfig(id="node-1")]
         node = next((n for n in nodes if n.id == node_id), nodes[0])
         is_remote = node.mode == "ssh" and node.ip and node.ip not in ("127.0.0.1", "localhost")

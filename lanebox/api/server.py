@@ -103,7 +103,7 @@ def build_routes_snapshot(ctx: LaneBoxContext) -> dict[str, Any]:
             continue
         host = str(meta.get("xxl_host") or "").strip()
         if not host:
-            node = nodes_by_id.get(str(meta.get("node_id") or ""))
+            node = nodes_by_id.get(str(meta.get("node_id") or meta.get("node") or ""))
             if node is not None and node.mode == "ssh" and node.ip not in ("", "127.0.0.1", "localhost"):
                 host = node.ip
             else:
@@ -354,6 +354,25 @@ def create_http_server(ctx: LaneBoxContext, host: str = "127.0.0.1", port: int =
             )
             self._send_json(int(HTTPStatus.OK), {"ok": True, "token_id": token_id, "revoked": revoked})
 
+        def _try_http_overrides(self, method: str, path: str) -> bool:
+            reg = ctx.plugin_registry
+            if reg is None:
+                return False
+            for matcher, handler_fn in reg.http_overrides:
+                if matcher(method, path):
+                    handler_fn(self, method, ctx)
+                    return True
+            return False
+
+        def _try_http_fallbacks(self, method: str) -> bool:
+            reg = ctx.plugin_registry
+            if reg is None:
+                return False
+            for handler_fn in reg.http_fallbacks:
+                if handler_fn(self, method, ctx):
+                    return True
+            return False
+
         def do_HEAD(self) -> None:  # noqa: N802
             self.do_GET()
 
@@ -361,8 +380,12 @@ def create_http_server(ctx: LaneBoxContext, host: str = "127.0.0.1", port: int =
             parsed = urllib.parse.urlsplit(self.path)
             path = parsed.path
             qs = urllib.parse.parse_qs(parsed.query)
+            match_method = "GET"
 
-            if path == "/" or path == "/index.html":
+            if self._try_http_overrides(match_method, path):
+                return
+
+            if path in ("/", "/index.html", "/lanebox", "/lanebox/"):
                 self._send_file(ctx.web_dir / "index.html")
                 return
 
@@ -396,6 +419,8 @@ def create_http_server(ctx: LaneBoxContext, host: str = "127.0.0.1", port: int =
                 return
 
             if not path.startswith("/api/v1/"):
+                if self._try_http_fallbacks(match_method):
+                    return
                 self._send_json(int(HTTPStatus.NOT_FOUND), {"error": "not found"})
                 return
 
@@ -673,11 +698,16 @@ def create_http_server(ctx: LaneBoxContext, host: str = "127.0.0.1", port: int =
                 self._send_json(int(HTTPStatus.OK), {"ok": True, "items": ctx.store.list_audit(limit=limit)})
                 return
 
+            if self._try_http_fallbacks(match_method):
+                return
             self._send_json(int(HTTPStatus.NOT_FOUND), {"error": "not found"})
 
         def do_POST(self) -> None:  # noqa: N802
             parsed = urllib.parse.urlsplit(self.path)
             path = parsed.path
+
+            if self._try_http_overrides("POST", path):
+                return
 
             if path.startswith("/internal/xxl-proxy/"):
                 if not self._is_internal_trusted():
@@ -696,6 +726,8 @@ def create_http_server(ctx: LaneBoxContext, host: str = "127.0.0.1", port: int =
                 return
 
             if not path.startswith("/api/v1/"):
+                if self._try_http_fallbacks("POST"):
+                    return
                 self._send_json(int(HTTPStatus.NOT_FOUND), {"error": "not found"})
                 return
 
@@ -952,13 +984,20 @@ def create_http_server(ctx: LaneBoxContext, host: str = "127.0.0.1", port: int =
                 self._handle_revoke_token(tid, ident)
                 return
 
+            if self._try_http_fallbacks("POST"):
+                return
             self._send_json(int(HTTPStatus.NOT_FOUND), {"error": "not found"})
 
         def do_DELETE(self) -> None:  # noqa: N802
             parsed = urllib.parse.urlsplit(self.path)
             path = parsed.path
 
+            if self._try_http_overrides("DELETE", path):
+                return
+
             if not path.startswith("/api/v1/"):
+                if self._try_http_fallbacks("DELETE"):
+                    return
                 self._send_json(int(HTTPStatus.NOT_FOUND), {"error": "not found"})
                 return
 
@@ -995,6 +1034,8 @@ def create_http_server(ctx: LaneBoxContext, host: str = "127.0.0.1", port: int =
                 self._handle_revoke_token(tid, ident)
                 return
 
+            if self._try_http_fallbacks("DELETE"):
+                return
             self._send_json(int(HTTPStatus.NOT_FOUND), {"error": "not found"})
 
     return ThreadingHTTPServer((host, int(port)), _Handler)

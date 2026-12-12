@@ -620,3 +620,77 @@ services:
             httpd.server_close()
             mq_srv.shutdown()
             mq_srv.server_close()
+
+    def test_v041_container_prefix_and_strangler_hooks(self) -> None:
+        cfg = validate_config_dict(
+            {
+                "project": {"base_domain": "v41.example.test"},
+                "cluster": {"container_prefix": "acme-gray"},
+                "services": {"backend": {"order-service": {"repo_url": "https://github.com/example-org/order.git"}}},
+            }
+        )
+        self.assertEqual(cfg.cluster.container_prefix, "acme-gray")
+        with self.assertRaises(ValueError):
+            validate_config_dict({"project": {"base_domain": "v41.example.test"}, "cluster": {"container_prefix": "INVALID!"}})
+
+        ctx = build_context(REPO_ROOT / "lanebox.example.yaml", self.root / "v41-data")
+        ctx.cfg = cfg
+        seen_filters: list[list[str]] = []
+        rt = DockerRuntimeDriver(
+            cfg,
+            ctx.instances,
+            ctx.store,
+            runner=lambda cmd, **_kw: seen_filters.append(list(cmd)) or SimpleNamespace(returncode=0, stdout="c1\nc2\n", stderr=""),
+        )
+        self.assertEqual(rt.container_name("order-service", "feat-1"), "acme-gray-order-service-feat-1")
+        snap = NodeScheduler(cfg).probe_node(cfg.cluster.nodes[0] if cfg.cluster.nodes else replace(load_config(REPO_ROOT / "lanebox.example.yaml").cluster.nodes[0]), runtime=rt)
+        self.assertEqual(snap["container_count"], 2)
+        self.assertTrue(any("name=^acme-gray-" in cmd for cmd in seen_filters), seen_filters)
+
+        # Register Strangler-Fig migration hooks
+        assert ctx.plugin_registry is not None
+        startup_called = [False]
+        ctx.plugin_registry.register_startup_hook(lambda _c: startup_called.__setitem__(0, True))
+        ctx.plugin_registry.register_http_override(
+            lambda m, p: m == "GET" and p == "/",
+            lambda h, _m, _c: h._send_json(200, {"legacy_root": True}),
+        )
+
+        def _fallback(h, m, _c) -> bool:
+            if m == "GET" and h.path == "/legacy/extra":
+                h._send_json(200, {"legacy_fallback": True})
+                return True
+            return False
+
+        ctx.plugin_registry.register_http_fallback(_fallback)
+        ctx.plugin_registry.register_deploy_executor(lambda job, _wk: {"ok": True, "delegated": job["job_id"]})
+
+        for fn in ctx.plugin_registry.startup_hooks:
+            fn(ctx)
+        self.assertTrue(startup_called[0])
+
+        wk = DeployWorker(
+            cfg,
+            ctx.store,
+            ctx.instances,
+            rt,
+            NodeScheduler(cfg),
+            workspace_root=self.root / "ws-v41",
+            plugin_registry=ctx.plugin_registry,
+            health_timeout=0,
+        )
+        self.assertEqual(wk.execute({"job_id": "job-delegated-1"}), {"ok": True, "delegated": "job-delegated-1"})
+
+        httpd = create_http_server(ctx, host="127.0.0.1", port=0)
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            with urllib.request.urlopen(f"{base}/", timeout=5) as r_root:
+                self.assertTrue(json.loads(r_root.read().decode("utf-8"))["legacy_root"])
+            with urllib.request.urlopen(f"{base}/lanebox", timeout=5) as r_lb:
+                self.assertIn("LaneBox Control Plane", r_lb.read().decode("utf-8"))
+            with urllib.request.urlopen(f"{base}/legacy/extra", timeout=5) as r_fb:
+                self.assertTrue(json.loads(r_fb.read().decode("utf-8"))["legacy_fallback"])
+        finally:
+            httpd.shutdown()
+            httpd.server_close()

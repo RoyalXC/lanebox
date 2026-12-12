@@ -14,6 +14,7 @@ JVM_MEM_RE = re.compile(r"^([1-9][0-9]{2,3}[mM]|[1-4][gG])$")
 HEADER_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9-]{1,63}$")
 NODE_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,31}$")
 SERVICE_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
+CONTAINER_PREFIX_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 
 
 @dataclass(frozen=True)
@@ -57,6 +58,7 @@ class ClusterConfig:
     sql_change_patterns: tuple[str, ...] = ("\\.sql$", "/db/migration/", "liquibase", "flyway")
     nodes: tuple[ClusterNodeConfig, ...] = ()
     auto_teardown_merged: bool = False
+    container_prefix: str = "lanebox"
     dns_servers: tuple[str, ...] = ()
     extra_hosts: tuple[str, ...] = ()
     merged_grace_minutes: int = 0
@@ -247,6 +249,9 @@ def validate_config_dict(raw: dict[str, Any]) -> LaneBoxConfig:
     nacos_verify_soak_sec = float(cl_raw.get("nacos_verify_soak_sec", 0.0))
     if nacos_verify_soak_sec < 0.0:
         raise ValueError("cluster.nacos_verify_soak_sec must be >= 0")
+    container_prefix = str(cl_raw.get("container_prefix") or "lanebox").strip()
+    if not CONTAINER_PREFIX_RE.fullmatch(container_prefix):
+        raise ValueError(f"invalid cluster.container_prefix: {container_prefix!r}")
 
     nodes_out: list[ClusterNodeConfig] = []
     for n_raw in cl_raw.get("nodes") or []:
@@ -267,6 +272,7 @@ def validate_config_dict(raw: dict[str, Any]) -> LaneBoxConfig:
         sql_change_patterns=patterns,
         nodes=tuple(nodes_out),
         auto_teardown_merged=bool(cl_raw.get("auto_teardown_merged", False)),
+        container_prefix=container_prefix,
         dns_servers=dns_servers,
         extra_hosts=extra_hosts,
         merged_grace_minutes=merged_grace_minutes,

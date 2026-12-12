@@ -4,6 +4,17 @@ All notable changes to LaneBox are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] - 2026-12-13
+
+### Added
+
+- **Configurable container prefix (`cluster.container_prefix`)**: supports existing container naming schemes (default `lanebox`) in `DockerRuntimeDriver` and `NodeScheduler` without breaking live containers, plus legacy `node` / `node_id` field resolution.
+- **Strangler-Fig enterprise migration hooks on `PluginRegistry`**:
+  - `register_http_override(matcher, handler)` and `register_http_fallback(handler)` for mounting legacy control-plane routes inside the single-process LaneBox HTTP server;
+  - `register_startup_hook(fn)` for plugin initialization during `lanebox serve`;
+  - `register_deploy_executor(fn)` to delegate build/deploy execution to containerized or external pipeline runners;
+  - Always serves the native LaneBox console at `/lanebox` (alongside `/`) so administrators keep access even when `/` is overridden by a legacy UI.
+
 ## [0.4.0] - 2026-12-13
 
 ### Added

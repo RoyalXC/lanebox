@@ -203,6 +203,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "serve":
         ctx = build_context(cfg_path, Path(args.data_dir).expanduser().resolve(), control_port=args.port)
         httpd = create_http_server(ctx, host=args.host, port=args.port)
+        if ctx.plugin_registry is not None:
+            for hook_fn in ctx.plugin_registry.startup_hooks:
+                hook_fn(ctx)
         monitor: LaneMonitor | None = None
         if float(args.monitor_interval or 0) > 0:
             assert ctx.runtime is not None and ctx.scheduler is not None

@@ -79,7 +79,7 @@ class McpStdioServerTests(unittest.TestCase):
                 responses = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
                 by_id = {r["id"]: r for r in responses}
                 self.assertEqual(by_id[1]["result"]["serverInfo"]["name"], "lanebox-mcp")
-                self.assertEqual(by_id[1]["result"]["serverInfo"]["version"], "0.4.0")
+                self.assertEqual(by_id[1]["result"]["serverInfo"]["version"], "0.4.1")
                 tool_names = [t["name"] for t in by_id[2]["result"]["tools"]]
                 self.assertEqual(len(tool_names), 18)
                 for expected in (

@@ -37,6 +37,9 @@ Defined in [`lanebox/plugins/base.py`](../lanebox/plugins/base.py) and [`lanebox
 | **`MergeDetector`** | `register_merge_detector(detector)` | Detect merged branches via custom VCS APIs with optional `merged_at` timestamp |
 | **`WorkbenchPlugin`** | `register_workbench_plugin(plugin)` | Advertise custom developer tools in `GET /api/v1/plugins` and `lanectl plugins` |
 | **Extension Routes** | `register_ext_route(plugin_id, handler)` | Mount authenticated `GET/POST/DELETE /api/v1/ext/<plugin_id>/<subpath>` endpoints |
+| **HTTP Override / Fallback** | `register_http_override` / `register_http_fallback` | Strangler-Fig hooks to intercept or fall back legacy HTTP routes while keeping `/lanebox` and `/api/v1/*` intact |
+| **Startup Hook** | `register_startup_hook(fn)` | Initialize plugin caches or background pollers cleanly on `lanebox serve` |
+| **Deploy Executor** | `register_deploy_executor(fn)` | Delegate `DeployWorker.execute` to containerized build tools or external runners |
 
 ## 3. Built-In Enterprise Features (`v0.4.0`)
 
@@ -107,6 +110,11 @@ adapters:
   - `GET /api/v1/jobs/<job_id>/stream`
   - `GET /api/v1/logs/<service>/<tag>/stream`
 - Configure `adapters.rocketmq.replay_api_url` or `adapters.rocketmq.tool_command` to enable `GET /api/v1/mq/topics`, `POST /api/v1/mq/query`, and `POST /api/v1/mq/replay`.
+
+### Configurable Container Prefix & Dedicated `/lanebox` UI Mount (`v0.4.1`)
+
+- Set `cluster.container_prefix` (default `lanebox`, pattern `^[a-z0-9][a-z0-9-]{0,31}$`) so `DockerRuntimeDriver` and `NodeScheduler` count and manage containers matching existing platform prefixes cleanly.
+- The LaneBox Web UI is always reachable at `/lanebox` (and `/` unless overridden via `register_http_override`).
 
 ## 4. Minimal Enterprise Plugin Example
 

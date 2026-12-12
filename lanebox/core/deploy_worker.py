@@ -148,6 +148,8 @@ class DeployWorker:
 
     def execute(self, job: dict[str, Any]) -> dict[str, Any]:
         """Run one queued deploy job synchronously inside a worker thread."""
+        if self.plugin_registry is not None and self.plugin_registry.deploy_executor is not None:
+            return self.plugin_registry.deploy_executor(job, self)
         job_id = str(job["job_id"])
         kind = str(job.get("kind") or "backend")
         service = str(job.get("service") or "")
