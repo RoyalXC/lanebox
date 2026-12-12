@@ -14,6 +14,10 @@ LaneBox lets engineering teams spin up isolated feature lanes beside a shared `t
 
 ## Workbench Preview
 
+**Interactive Demo Walkthrough** (Baseline vs Feature Lane -> Shadow DOM Overlay Routing Matrix, Quick Logs & Direct `@XxlJob` Trigger -> Raycast Dark Control Plane & Live Smoke Probe):
+
+![LaneBox Live Interactive Demo](./docs/assets/lanebox-demo.gif)
+
 **Raycast-inspired Dark/Light Control Plane** (`+ Deploy`, `Tokens`, `sleep`/`wake`/`teardown`, container logs + error summary, ingress smoke probe, live node memory, and direct `@XxlJob` trigger):
 
 ![LaneBox Control Plane Dashboard (Raycast Dark)](./docs/assets/dashboard-dark.png)

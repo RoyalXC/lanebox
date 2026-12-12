@@ -14,6 +14,10 @@ LaneBox 允许团队在不侵入共享 `test` K8s 集群和 CI 流水线的前�
 
 ## 界面与工作台预览
 
+**全链路交互演示**（基线对比特性泳道路由 -> 页面内 Shadow DOM 悬浮球直查路由/日志/触发 `@XxlJob` -> Raycast 纯黑控制面实时拨测）：
+
+![LaneBox Live Interactive Demo](./docs/assets/lanebox-demo.gif)
+
 **Raycast 风格纯黑暗色 / 浅色控制面看板**（支持网页一键部署/下线、个人 Token 签发吊销、休眠/唤醒、容器日志与 ERROR 签名摘要、边缘拨测、节点内存监控与 `@XxlJob` 触发）：
 
 ![LaneBox Control Plane Dashboard (Raycast Dark)](./docs/assets/dashboard-dark.png)
