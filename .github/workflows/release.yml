@@ -13,6 +13,9 @@ permissions:
 jobs:
   release:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -55,7 +58,11 @@ jobs:
           IMAGE="ghcr.io/$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
           TAG_NAME="${GITHUB_REF_NAME:-main}"
           echo "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-          docker build -t "${IMAGE}:${TAG_NAME}" .
+          docker build \
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --label "org.opencontainers.image.licenses=Apache-2.0" \
+            -t "${IMAGE}:${TAG_NAME}" .
           docker push "${IMAGE}:${TAG_NAME}"
           if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
             docker tag "${IMAGE}:${TAG_NAME}" "${IMAGE}:latest"
