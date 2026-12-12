@@ -3,6 +3,7 @@
 [中文文档](./README_zh-CN.md)
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](./LICENSE)
+[![Release](https://img.shields.io/github/v/release/RoyalXC/lanebox)](https://github.com/RoyalXC/lanebox/releases)
 [![Python 3.11+ Zero-Deps](https://img.shields.io/badge/Python-3.11%2B%20Stdlib%20Only-3776ab.svg)](./pyproject.toml)
 [![Spring Boot 3 Starter](https://img.shields.io/badge/Spring%20Boot-3.x%20Starter-6db33f.svg)](./adapters/spring-lane-starter/README.md)
 [![CI](https://github.com/RoyalXC/lanebox/actions/workflows/ci.yml/badge.svg)](https://github.com/RoyalXC/lanebox/actions/workflows/ci.yml)
@@ -25,13 +26,14 @@ LaneBox lets engineering teams spin up isolated feature lanes beside a shared `t
 
 ## Why LaneBox?
 
-| Challenge | Heavy Service Mesh (Istio / MSE) | Laptop Tunnels (Telepresence / Mirrord) | LaneBox |
-| :--- | :--- | :--- | :--- |
-| **Cluster Footprint** | Invades shared K8s control plane | Needs K8s API access per developer | Zero K8s intrusion (Docker side-car host) |
-| **Shareable Test URLs** | Complex VirtualService setups | Breaks when laptop sleeps or disconnects | Always-on `<tag>.lane.example.test` with TTL & sleep/wake |
-| **Memory Efficiency** | Heavy sidecars/agents | Local laptop RAM | Per-service `-Xmx` budgets + `sleep` (stop, keep artifacts) / `wake` |
-| **Developer Workbench** | Routing only | Local IDE only | In-page Shadow DOM overlay (routing matrix, logs, job trigger, MQ replay) |
-| **AI Coding Agent Ready** | None | CLI tunnel only | Native Stdio MCP server + `plan` (Git/SQL) -> `smoke` -> `xxl` -> `sleep` loop |
+| Challenge | Shared `test` Env | Heavy Service Mesh (Istio / MSE) | Laptop Tunnels (Telepresence / Mirrord) | LaneBox |
+| :--- | :--- | :--- | :--- | :--- |
+| **Isolation & Shareable URLs** | Branches overwrite each other constantly | Isolated via complex `VirtualService` rules | Breaks when developer laptop sleeps | Always-on `<tag>.lane.example.test` with TTL & baseline fallback |
+| **Setup & Dependencies** | Shared CI/CD & K8s pipeline bottlenecks | Invades shared K8s control plane | Requires per-developer K8s API access | Single Docker VM + **Python 3.11+ stdlib only (zero pip deps)** |
+| **Memory Efficiency** | Fixed baseline footprint | Heavy sidecars & control-plane agents | Consumes local laptop RAM | Per-service `-Xmx` budgets, Fast-Patch & `sleep` / `wake` |
+| **Developer Workbench** | None (manual K8s logs/port-forward) | Routing rules only | Local IDE debugging only | In-page Shadow DOM overlay (routing matrix, logs, `@XxlJob`, MQ) |
+| **AI Coding Agent Ready** | Shared state breaks concurrent agents | No native agent loop | CLI tunnel only | Built-in **18-tool Stdio MCP** + `--json` CLI (`plan -> smoke -> sleep`) |
+| **Legacy Migration** | Risky all-or-nothing rewrites | High migration cost | Dev-only workaround | **Strangler-Fig** `http_overrides` / `startup_hooks` / `deploy_executor` |
 
 ## Architecture
 
@@ -66,13 +68,13 @@ docker compose up --build -d
 
 ```bash
 docker build -t lanebox:local .
-# Or pull published release image: docker pull ghcr.io/royalxc/lanebox:v0.4.0
+# Or pull published release image: docker pull ghcr.io/royalxc/lanebox:v0.4.1
 
 docker run -d --name lanebox-control \
   -p 18099:18099 \
   -e LANEBOX_ADMIN_TOKEN="dev-admin-token" \
   -v lanebox-data:/var/lib/lanebox \
-  ghcr.io/royalxc/lanebox:v0.4.0
+  ghcr.io/royalxc/lanebox:v0.4.1
 ```
 
 ### Option C: Zero-Dependency Local Python & `lanectl` CLI
@@ -138,8 +140,16 @@ Configure your coding agent directly with Python stdlib (`mcp/server.py`, **18 t
 - **M0–M4 (`v0.1.0` Done)**: Clean-room foundation, declarative config, Raycast dashboard, 3-tab Shadow DOM overlay, Spring Boot 3 starter & 3-minute demo, Edge Nginx/TLS generators, container image, and automated GHCR releases.
 - **M5 (`v0.2.0` Done)**: Full end-to-end `DeployWorker`, teardown, live local/SSH host RAM probing, `LaneMonitor` daemon, `/internal/config-proxy/` + XXL `accessToken` caching + PID port discovery, Dashboard UI, and MCP + `lanectl` parity.
 - **M6 (`v0.3.0` Done)**: Multi-node SSH `scp` artifact sync, `network_mode: bridge|host`, `builder: custom_shell`, `lanebox init`, `auto_teardown_merged`, trace-correlated `smoke --verify-service`, zero-Nacos dynamic Spring routing (`LaneServiceRouter` + JUnit 5 tests), Edge Nginx `--frontends-root`, systemd unit, and production guide.
-- **M7 (`v0.4.0` Done)**: Enterprise Pluggable Architecture (`PluginRegistry` + `plugins.modules` + `/api/v1/ext/<plugin>/*`), `ForwardAuthProvider`, ABI-guarded Java `maven_fast_patch`, persistent job logs + SSE streams, disk quota `artifact_gc`, `GitLabMergeDetector` / `GitHubMergeDetector` + `merged_grace_minutes`, `--dns`/`--add-host`/volume & `ContainerHook`, Nacos soak checks, RocketMQ bridge, Nginx extension injection, **18 MCP tools**, and [`docs/PLUGINS.md`](./docs/PLUGINS.md). See [`CHANGELOG.md`](./CHANGELOG.md).
-- **Future**: Native Go / Python framework starters and Kubernetes Deployment runtime driver.
+- **M7 (`v0.4.0` Done)**: Enterprise Pluggable Architecture (`PluginRegistry` + `plugins.modules` + `/api/v1/ext/<plugin>/*`), `ForwardAuthProvider`, ABI-guarded Java `maven_fast_patch`, persistent job logs + SSE streams, disk quota `artifact_gc`, `GitLabMergeDetector` / `GitHubMergeDetector` + `merged_grace_minutes`, `--dns`/`--add-host`/volume & `ContainerHook`, Nacos soak checks, RocketMQ bridge, Nginx extension injection, **18 MCP tools**, and [`docs/PLUGINS.md`](./docs/PLUGINS.md).
+- **`v0.4.1` (Done)**: Strangler-Fig enterprise migration hooks (`http_overrides`, `http_fallbacks`, `startup_hooks`, `deploy_executor` on `PluginRegistry`), configurable `cluster.container_prefix` matching existing platform containers, and dedicated `/lanebox` UI co-existence route. See [`CHANGELOG.md`](./CHANGELOG.md).
+- **Future**: Native Go / Python / Node.js framework adapters, Kafka message bridge, and Kubernetes Deployment runtime driver.
+
+## Contributing
+
+Contributions are welcome! LaneBox keeps its core within the **Python 3.11+ standard library** with zero runtime dependencies and uses clean plugin slots for ecosystem adapters.
+
+- Read the developer workflow & PR checklist in [`CONTRIBUTING.md`](./CONTRIBUTING.md) and [`docs/PLUGINS.md`](./docs/PLUGINS.md).
+- Browse starter-friendly tasks labeled [`good first issue`](https://github.com/RoyalXC/lanebox/labels/good%20first%20issue).
 
 ## License
 

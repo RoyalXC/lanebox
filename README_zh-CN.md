@@ -3,6 +3,7 @@
 [English](./README.md)
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](./LICENSE)
+[![Release](https://img.shields.io/github/v/release/RoyalXC/lanebox)](https://github.com/RoyalXC/lanebox/releases)
 [![Python 3.11+ Zero-Deps](https://img.shields.io/badge/Python-3.11%2B%20%E9%9B%B6%E4%BE%9D%E8%B5%96-3776ab.svg)](./pyproject.toml)
 [![Spring Boot 3 Starter](https://img.shields.io/badge/Spring%20Boot-3.x%20Starter-6db33f.svg)](./adapters/spring-lane-starter/README.md)
 [![CI](https://github.com/RoyalXC/lanebox/actions/workflows/ci.yml/badge.svg)](https://github.com/RoyalXC/lanebox/actions/workflows/ci.yml)
@@ -22,6 +23,30 @@ LaneBox 允许团队在不侵入共享 `test` K8s 集群和 CI 流水线的前�
 ![In-Page Shadow DOM Overlay - Routing Matrix](./docs/assets/demo-overlay-matrix.png)
 
 ![In-Page Shadow DOM Overlay - Live XXL-JOB Trigger](./docs/assets/demo-overlay-xxl.png)
+
+## 为什么选择 LaneBox？
+
+| 研发痛点 | 共享 `test` 环境 | 重型服务网格 (Istio / MSE) | 本机隧道 (Telepresence / Mirrord) | LaneBox |
+| :--- | :--- | :--- | :--- | :--- |
+| **泳道隔离与可分享链接** | 多分支互相覆盖、频繁互相污染 | 依赖复杂 `VirtualService` 配置 | 开发者电脑合盖/断网即失效 | 常驻 `<tag>.lane.example.test`，自动过期与回落基线 |
+| **部署门槛与运行时依赖** | 受制于共享 CI 与 K8s 发版 | 侵入共享 K8s 控制面 | 需向每名开发者开放 K8s 权限 | 单机 Docker + **Python 3.11+ 纯标准库零三方依赖** |
+| **内存与打包效率** | 整套环境全量常驻 | Sidecar 与控制面内存开销高 | 消耗开发者本地笔记本内存 | 分服务 `-Xmx` 限额 + Fast-Patch 增量包 + `sleep` / `wake` |
+| **开发者联调工作台** | 无（手翻日志/手工转发） | 仅负责流量路由 | 仅限本地 IDE 断点调试 | 无侵入 Shadow DOM 悬浮球（路由矩阵 / 日志 / `@XxlJob` / MQ） |
+| **AI Coding Agent 闭环** | 并发修改同一环境极易冲突 | 缺少标准 Agent 验收接口 | 仅有命令行隧道 | 内置 **18 工具 Stdio MCP** + `--json` CLI（`plan -> smoke -> sleep`） |
+| **存量平台迁移成本** | 全量替换风险高 | 改造成本高 | 仅作临时个人替代 | **Strangler-Fig** `http_overrides` / `startup_hooks` / `deploy_executor` |
+
+## 系统架构
+
+```mermaid
+flowchart LR
+    Client["研发 / 测试 / AI Coding Agent"] --> Edge["Edge Nginx & TLS (*.lane.example.test)"]
+    Edge -->|"注入 X-Lane-Tag 与悬浮球"| SvcA["order-service (泳道: feat-x)"]
+    Edge -->|"未部署服务自动回落基线"| BaseB["auth-service (共享 baseline)"]
+    Control["LaneBox 控制面 (Python 零依赖内核)"] -->|"调度 / 休眠 / 唤醒"| SvcA
+    Control -->|"边缘拨测与链路日志"| Edge
+    Control -->|"直连 Beat / Run / Log"| SvcA
+    Control -->|"告警卡片"| Notify["飞书 / Slack / Webhook"]
+```
 
 ## 核心优势
 
@@ -50,13 +75,13 @@ docker compose up --build -d
 
 ```bash
 docker build -t lanebox:local .
-# 或直接拉取发布镜像：docker pull ghcr.io/royalxc/lanebox:v0.4.0
+# 或直接拉取发布镜像：docker pull ghcr.io/royalxc/lanebox:v0.4.1
 
 docker run -d --name lanebox-control \
   -p 18099:18099 \
   -e LANEBOX_ADMIN_TOKEN="dev-admin-token" \
   -v lanebox-data:/var/lib/lanebox \
-  ghcr.io/royalxc/lanebox:v0.4.0
+  ghcr.io/royalxc/lanebox:v0.4.1
 ```
 
 ### 方式三：零依赖本地 Python 启动 & `lanectl` CLI
@@ -120,8 +145,16 @@ python3 cli/lanectl.py teardown --tag feat-order-discount
 - **M0–M4（`v0.1.0` 已完成）**：Clean-Room 立项、`lanebox.yaml`、SQLite 状态/审计/Token、Raycast 双主题看板、Shadow DOM 悬浮球、Spring Boot 3 Starter 与 3 分钟演示沙箱、Edge Nginx/TLS 脚手架与 GHCR 自动化发版。
 - **M5（`v0.2.0` 已完成）**：完整端到端 `DeployWorker`、泳道销毁、本地与 SSH 节点真实内存探活、`LaneMonitor` 后台巡检、`/internal/config-proxy/` + XXL `accessToken` 缓存与 PID 端口发现、看板 `+ Deploy` / `Teardown` / `Tokens` 界面与 MCP/CLI 齐平。
 - **M6（`v0.3.0` 已完成）**：多节点 SSH `scp` 产物分发与清理、`network_mode: bridge|host`、`custom_shell` 构建器、`lanebox init` 脚手架、`auto_teardown_merged`、Trace 关联拨测（`smoke --verify-service`）、零 Nacos 动态路由（`LaneServiceRouter` + JUnit 5 测试）、前端静态兜底渲染、systemd 单元与生产部署文档。
-- **M7（`v0.4.0` 已完成）**：企业可插拔扩展体系（`PluginRegistry` + `plugins.modules` + `/api/v1/ext/<plugin>/*`）、`ForwardAuthProvider`、Java ABI 守卫 `maven_fast_patch`、持久化构建日志与 SSE 实时流、产物配额 `artifact_gc`、GitLab/GitHub MR/PR 合并检测与宽限期、`--dns`/`--add-host`/卷挂载与 `ContainerHook`、Nacos soak 校验、RocketMQ 桥接、Nginx 扩展脚本注入、**18 工具 MCP** 与 [`docs/PLUGINS.md`](./docs/PLUGINS.md)。详见 [`CHANGELOG.md`](./CHANGELOG.md)。
-- **未来规划**：Go / Python 原生框架适配器、Kubernetes Deployment 运行时驱动。
+- **M7（`v0.4.0` 已完成）**：企业可插拔扩展体系（`PluginRegistry` + `plugins.modules` + `/api/v1/ext/<plugin>/*`）、`ForwardAuthProvider`、Java ABI 守卫 `maven_fast_patch`、持久化构建日志与 SSE 实时流、产物配额 `artifact_gc`、GitLab/GitHub MR/PR 合并检测与宽限期、`--dns`/`--add-host`/卷挂载与 `ContainerHook`、Nacos soak 校验、RocketMQ 桥接、Nginx 扩展脚本注入、**18 工具 MCP** 与 [`docs/PLUGINS.md`](./docs/PLUGINS.md)。
+- **`v0.4.1`（已完成）**：Strangler-Fig 企业渐进式兼容扩展钩子（`http_overrides`、`http_fallbacks`、`startup_hooks`、`deploy_executor`）、支持配置自定义容器前缀（`cluster.container_prefix`）以直接兼容既有平台运行中容器，并新增 `/lanebox` 专属控制台共存路由。详见 [`CHANGELOG.md`](./CHANGELOG.md)。
+- **未来规划**：Go / Python / Node.js 原生框架适配器、Kafka 消息桥接与 Kubernetes Deployment 运行时驱动。
+
+## 参与贡献
+
+欢迎提交 PR 或 Issue 共建！LaneBox 控制面与 CLI 坚持**仅使用 Python 3.11+ 标准库（零三方依赖）**，并通过标准插件槽位扩展生态能力：
+
+- 开发规范与本地测试流程详见 [`CONTRIBUTING.md`](./CONTRIBUTING.md) 与 [`docs/PLUGINS.md`](./docs/PLUGINS.md)；
+- 推荐从带有 [`good first issue`](https://github.com/RoyalXC/lanebox/labels/good%20first%20issue) 标签的社区任务入手。
 
 ## 开源协议
 
