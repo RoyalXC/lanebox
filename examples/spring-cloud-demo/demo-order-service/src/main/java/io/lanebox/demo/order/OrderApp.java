@@ -86,6 +86,7 @@ public class OrderApp {
 
     @XxlJob("orderSyncDemoJob")
     public void orderSyncDemoJob(String params, List<String> logOut) {
+        log.info("Running @XxlJob(orderSyncDemoJob) lane={} params={}", props.getCurrentLane(), params);
         logOut.add(Instant.now() + " [orderSyncDemoJob] started in lane=" + props.getCurrentLane() + " params=" + params);
         logOut.add(Instant.now() + " [orderSyncDemoJob] synced 3 orders cleanly");
         logOut.add("----------- xxl-job job execute end(finish) -----------");

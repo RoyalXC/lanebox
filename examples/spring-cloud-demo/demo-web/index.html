@@ -3,41 +3,272 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>LaneBox Spring Demo App</title>
+  <title>LaneBox Spring Boot 3 Demo</title>
   <style>
-    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #f8fafc; color: #0f172a; padding: 24px; }
-    .wrap { max-width: 820px; margin: 0 auto; background: #fff; border: 1px solid #e2e8f0; border-radius: 12px; padding: 20px 24px; box-shadow: 0 2px 8px rgba(15, 23, 42, 0.05); }
-    h1 { margin: 0 0 8px; font-size: 20px; }
-    .sub { color: #475569; font-size: 13.5px; margin-bottom: 16px; }
-    .row { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 14px; }
-    button { border: 1px solid #cbd5e1; background: #2563eb; color: #fff; border-radius: 8px; padding: 8px 14px; font-size: 13px; font-weight: 600; cursor: pointer; }
-    button.sec { background: #fff; color: #334155; }
-    pre { background: #0f172a; color: #e2e8f0; padding: 14px; border-radius: 8px; overflow: auto; font-size: 12px; line-height: 1.5; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #060608;
+      color: #f4f4f6;
+      padding: 28px 20px 64px;
+    }
+    .wrap {
+      max-width: 960px;
+      margin: 0 auto;
+      background: #0e0e11;
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      border-radius: 16px;
+      padding: 22px 24px;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+    .top {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    h1 { margin: 0 0 6px; font-size: 20px; font-weight: 700; }
+    .sub { margin: 0; color: #a1a1aa; font-size: 13.5px; line-height: 1.5; max-width: 650px; }
+    .sub code { color: #e4e4e7; background: rgba(255,255,255,0.06); padding: 1px 6px; border-radius: 5px; }
+    .host-bar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      font-size: 11.5px;
+      font-weight: 600;
+      padding: 3px 10px;
+      border-radius: 999px;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      background: #17171b;
+      color: #d4d4d8;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+    .pill.lane {
+      background: rgba(34, 197, 94, 0.15);
+      border-color: rgba(74, 222, 128, 0.36);
+      color: #4ade80;
+    }
+    .pill.base {
+      background: #1c1c21;
+      color: #a1a1aa;
+    }
+    .nav-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      padding-top: 4px;
+    }
+    .btn {
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      background: #18181d;
+      color: #f4f4f6;
+      border-radius: 9px;
+      padding: 8px 13px;
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+      text-decoration: none;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .btn:hover { border-color: #60a5fa; }
+    .btn.primary { background: #2563eb; border-color: #2563eb; color: #ffffff; }
+    .hops {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 12px;
+    }
+    .hop {
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      background: #141418;
+      border-radius: 12px;
+      padding: 13px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      transition: border-color 0.2s, background 0.2s;
+    }
+    .hop.hit {
+      border-color: rgba(74, 222, 128, 0.45);
+      background: rgba(34, 197, 94, 0.08);
+    }
+    .hop.fallback {
+      border-color: rgba(148, 163, 184, 0.3);
+      background: #141418;
+    }
+    .hop-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+    .hop-name { font-size: 13px; font-weight: 700; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .hop-meta { font-size: 12px; color: #a1a1aa; }
+    pre {
+      margin: 0;
+      background: #040406;
+      border: 1px solid rgba(255, 255, 255, 0.09);
+      color: #e4e4e7;
+      padding: 14px 16px;
+      border-radius: 10px;
+      overflow: auto;
+      font-size: 12px;
+      line-height: 1.55;
+      min-height: 210px;
+    }
+    @media (max-width: 720px) {
+      .hops { grid-template-columns: 1fr; }
+    }
   </style>
 </head>
 <body>
   <div class="wrap">
-    <h1>LaneBox Spring Boot 3 Demo</h1>
-    <p class="sub">
-      Test subdomain routing and cross-service fallback: <code>demo-gateway</code> routes to
-      <code>demo-order-service</code> (deployed in lane <code>feat-order</code>) which calls
-      <code>demo-user-service</code> (falls back to shared <code>baseline</code>).
-    </p>
-    <div class="row">
-      <button id="btn-order" type="button">Call GET /api/orders/1001</button>
-      <button id="btn-user" class="sec" type="button">Call GET /api/users/42</button>
+    <div class="top">
+      <div>
+        <h1>LaneBox Spring Boot 3 Demo</h1>
+        <p class="sub">
+          Inspect automatic subdomain routing &amp; cross-service baseline fallback:
+          <code>demo-gateway</code> routes to <code>demo-order-service</code> (lane <code>feat-order</code>)
+          which calls <code>demo-user-service</code> (shared <code>baseline</code>).
+        </p>
+      </div>
+      <div class="host-bar">
+        <span id="host-pill" class="pill">-</span>
+        <span id="lane-pill" class="pill base">BASELINE</span>
+      </div>
     </div>
-    <pre id="out">Click a button above to trace swimlane routing...</pre>
+
+    <div class="nav-row">
+      <a id="link-baseline" class="btn" href="#">Switch to Baseline</a>
+      <a id="link-lane" class="btn" href="#">Switch to feat-order Lane</a>
+      <a id="link-control" class="btn" href="http://127.0.0.1:18099/?token=demo-admin-token" target="_blank" rel="noopener">Open Control Plane</a>
+    </div>
+
+    <div class="hops">
+      <div id="hop-gateway" class="hop">
+        <div class="hop-head">
+          <span class="hop-name">1. demo-gateway</span>
+          <span id="hop-gateway-badge" class="pill base">IDLE</span>
+        </div>
+        <div id="hop-gateway-meta" class="hop-meta">Entry Spring Boot router</div>
+      </div>
+      <div id="hop-order" class="hop">
+        <div class="hop-head">
+          <span class="hop-name">2. demo-order-service</span>
+          <span id="hop-order-badge" class="pill base">IDLE</span>
+        </div>
+        <div id="hop-order-meta" class="hop-meta">Feature lane candidate + @XxlJob</div>
+      </div>
+      <div id="hop-user" class="hop">
+        <div class="hop-head">
+          <span class="hop-name">3. demo-user-service</span>
+          <span id="hop-user-badge" class="pill base">IDLE</span>
+        </div>
+        <div id="hop-user-meta" class="hop-meta">Untouched shared baseline</div>
+      </div>
+    </div>
+
+    <div class="nav-row">
+      <button id="btn-order" class="btn primary" type="button">Call GET /api/orders/1001</button>
+      <button id="btn-user" class="btn" type="button">Call GET /api/users/42</button>
+    </div>
+
+    <pre id="out">Click "Call GET /api/orders/1001" to trace live multi-hop routing...</pre>
   </div>
 
   <script>
-    window.LANEBOX = { apiBase: "/__lanebox", controlUrl: "http://deploy.localhost:18099" };
+    window.LANEBOX = {
+      apiBase: "/__lanebox",
+      controlUrl: "http://127.0.0.1:18099/?token=demo-admin-token",
+      defaultToken: "demo-admin-token"
+    };
+
+    (function () {
+      var host = String(location.hostname || "localhost").toLowerCase();
+      var parts = host.split(".");
+      var lane = (parts.length >= 2 && parts[0] !== "baseline" && parts[0] !== "deploy" && parts[0] !== "localhost") ? parts[0] : "";
+      var portSuffix = location.port ? ":" + location.port : ":8088";
+      document.getElementById("host-pill").textContent = location.host || "localhost";
+      var lp = document.getElementById("lane-pill");
+      if (lane) {
+        lp.className = "pill lane";
+        lp.textContent = "LANE: " + lane;
+      } else {
+        lp.className = "pill base";
+        lp.textContent = "BASELINE";
+      }
+      document.getElementById("link-baseline").href = location.protocol + "//baseline.localhost" + portSuffix + "/";
+      document.getElementById("link-lane").href = location.protocol + "//feat-order.localhost" + portSuffix + "/";
+    })();
+
+    function setHop(id, cls, badgeCls, badgeTxt, metaTxt) {
+      var box = document.getElementById(id);
+      var bdg = document.getElementById(id + "-badge");
+      var meta = document.getElementById(id + "-meta");
+      if (box) box.className = "hop " + cls;
+      if (bdg) {
+        bdg.className = "pill " + badgeCls;
+        bdg.textContent = badgeTxt;
+      }
+      if (meta) meta.textContent = metaTxt;
+    }
+
+    function updateHops(path, data) {
+      var reqLane = data.requestedLane || "baseline";
+      setHop("hop-gateway", "fallback", "base", "ROUTER", "requestedLane=" + reqLane + " · routeMode=" + (data.gatewayRouteMode || "-"));
+      if (path.indexOf("/api/orders/") === 0) {
+        var payload = data.payload || {};
+        var orderLane = payload.instanceLane || "baseline";
+        var orderHit = orderLane !== "baseline";
+        setHop(
+          "hop-order",
+          orderHit ? "hit" : "fallback",
+          orderHit ? "lane" : "base",
+          orderHit ? "LANE HIT (" + orderLane + ")" : "BASELINE",
+          "service=demo-order-service · traceId=" + (data.traceId || "-")
+        );
+        var ds = payload.downstream || {};
+        var userResp = ds.response || {};
+        setHop(
+          "hop-user",
+          "fallback",
+          "base",
+          ds.routeMode === "lane" ? "LANE HIT" : "BASELINE FALLBACK",
+          "instanceLane=" + (userResp.instanceLane || "baseline") + " · incomingHeader=" + (userResp.incomingLaneHeader || "-")
+        );
+      } else {
+        var uPayload = data.payload || {};
+        setHop("hop-order", "", "base", "SKIPPED", "Direct gateway -> user route");
+        setHop(
+          "hop-user",
+          "fallback",
+          "base",
+          data.gatewayRouteMode === "lane" ? "LANE HIT" : "BASELINE FALLBACK",
+          "instanceLane=" + (uPayload.instanceLane || "baseline") + " · incomingHeader=" + (uPayload.incomingLaneHeader || "-")
+        );
+      }
+    }
+
     async function hit(path) {
       var out = document.getElementById("out");
       out.textContent = "Requesting " + path + " ...";
       try {
         var r = await fetch(path, { headers: { Accept: "application/json" } });
         var j = await r.json();
+        updateHops(path, j);
         out.textContent = JSON.stringify(j, null, 2);
       } catch (e) {
         out.textContent = "Request error: " + e.message;

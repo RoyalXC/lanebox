@@ -31,17 +31,18 @@ jobs:
       - name: Run hygiene guard
         run: python3 scripts/hygiene_guard.py
 
-      - name: Validate configurations
+      - name: Validate configurations & render Nginx template
         run: |
           python3 -m lanebox validate --config lanebox.example.yaml
           python3 -m lanebox validate --config examples/spring-cloud-demo/lanebox.demo.yaml
+          python3 runtime/nginx/render_nginx.py --config lanebox.example.yaml >/dev/null
 
       - name: Run unit and integration tests
         run: python3 -m unittest discover -s tests -v
 
       - name: Syntax check shell runtime & web scripts
         run: |
-          bash -n runtime/lanectl-node.sh
+          bash -n runtime/lanectl-node.sh runtime/bootstrap-worker.sh runtime/nginx/tls-ca.sh
           node --check lanebox/web/js/theme.js lanebox/web/js/app.js lanebox/web/overlay/lane-overlay.js
 
   spring-demo-build:
@@ -61,3 +62,12 @@ jobs:
         run: |
           mvn -B -q -f adapters/spring-lane-starter/pom.xml install -DskipTests
           mvn -B -q -f examples/spring-cloud-demo/pom.xml package -DskipTests
+
+  container-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build control-plane container image
+        run: docker build -t lanebox:ci-test .

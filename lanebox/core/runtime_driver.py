@@ -20,6 +20,7 @@ _SECRET_MASK_PATTERNS: list[tuple[re.Pattern[str], str]] = [
 ]
 _ERROR_RE = re.compile(r"\bERROR\b|\bException\b|\bFatal\b|Caused by:", re.I)
 _WARN_RE = re.compile(r"\bWARN\b", re.I)
+_CONTAINER_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$")
 
 
 def mask_secrets(text: str) -> str:
@@ -51,6 +52,13 @@ class DockerRuntimeDriver:
     def container_name(self, service: str, tag: str) -> str:
         return f"{self.container_prefix}-{service}-{tag}"
 
+    def resolve_container_name(self, service: str, tag: str, meta: Any = None) -> str:
+        if isinstance(meta, dict):
+            custom = str(meta.get("container_name") or "").strip()
+            if custom and _CONTAINER_NAME_RE.fullmatch(custom):
+                return custom
+        return self.container_name(service, tag)
+
     def _find_node(self, node_id: str) -> ClusterNodeConfig | None:
         for node in self.cfg.cluster.nodes:
             if node.id == node_id:
@@ -81,7 +89,7 @@ class DockerRuntimeDriver:
             return int(HTTPStatus.NOT_FOUND), {"error": f"instance not found: {service}:{tag}"}
         node = self._find_node(str(meta.get("node_id") or "node-1"))
         assert node is not None
-        cname = self.container_name(service, tag)
+        cname = self.resolve_container_name(service, tag, meta)
         self.run_on_node(node, ["docker", "update", "--restart=no", cname], timeout=10)
         proc = self.run_on_node(node, ["docker", "stop", "-t", "10", cname], timeout=25)
         if proc.returncode != 0:
@@ -107,7 +115,7 @@ class DockerRuntimeDriver:
             return int(HTTPStatus.NOT_FOUND), {"error": f"instance not found: {service}:{tag}"}
         node = self._find_node(str(meta.get("node_id") or "node-1"))
         assert node is not None
-        cname = self.container_name(service, tag)
+        cname = self.resolve_container_name(service, tag, meta)
         proc = self.run_on_node(node, ["docker", "start", cname], timeout=30)
         if proc.returncode != 0:
             return int(HTTPStatus.INTERNAL_SERVER_ERROR), {"error": proc.stderr.strip() or "docker start failed"}
@@ -140,12 +148,26 @@ class DockerRuntimeDriver:
         meta = (inst.get("backend") or {}).get(f"{service}:{tag}") or {}
         node = self._find_node(str((meta if isinstance(meta, dict) else {}).get("node_id") or "node-1"))
         assert node is not None
-        cname = self.container_name(service, tag)
+        has_custom_cname = isinstance(meta, dict) and bool(str(meta.get("container_name") or "").strip()) and bool(_CONTAINER_NAME_RE.fullmatch(str(meta.get("container_name") or "").strip()))
+        cname = self.resolve_container_name(service, tag, meta)
         tail_n = max(1, min(2000, int(lines or 120)))
-        proc = self.run_on_node(node, ["docker", "logs", "--tail", str(tail_n), cname], timeout=15)
-        if proc.returncode != 0:
-            return int(HTTPStatus.NOT_FOUND), {"error": proc.stderr.strip() or f"container {cname} logs unavailable"}
-        raw = ((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).splitlines()
+        log_file_raw = str(meta.get("log_file") or "").strip() if isinstance(meta, dict) else ""
+        raw: list[str] | None = None
+        if log_file_raw:
+            lp = Path(log_file_raw).expanduser()
+            if lp.is_file():
+                with lp.open("r", encoding="utf-8", errors="replace") as fh:
+                    raw = [ln.rstrip("\r\n") for ln in deque(fh, maxlen=tail_n)]
+                if not has_custom_cname:
+                    cname = lp.name
+        if raw is None:
+            try:
+                proc = self.run_on_node(node, ["docker", "logs", "--tail", str(tail_n), cname], timeout=15)
+            except FileNotFoundError as exc:
+                return int(HTTPStatus.NOT_FOUND), {"error": f"docker unavailable and no log_file configured ({exc})"}
+            if proc.returncode != 0:
+                return int(HTTPStatus.NOT_FOUND), {"error": proc.stderr.strip() or f"container {cname} logs unavailable"}
+            raw = ((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).splitlines()
         lvl = level.strip().upper()
         kw = q.strip().lower()
         filtered: list[str] = []

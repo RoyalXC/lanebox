@@ -1,0 +1,14 @@
+.git/
+.gitignore
+data/
+worktrees/
+docs/assets/
+__pycache__/
+*.py[cod]
+*.db
+*.db-wal
+*.db-shm
+*/target/
+target/
+.DS_Store
+.hygiene-blocklist.local

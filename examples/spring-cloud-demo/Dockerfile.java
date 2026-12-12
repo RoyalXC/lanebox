@@ -10,4 +10,4 @@ ARG MODULE=demo-order-service
 WORKDIR /app
 COPY --from=build /build/demo/${MODULE}/target/${MODULE}-0.1.0-SNAPSHOT.jar /app/app.jar
 ENV JAVA_OPTS="-Xms128m -Xmx256m -XX:+UseSerialGC"
-ENTRYPOINT ["sh", "-c", "exec java $JAVA_OPTS -jar /app/app.jar"]
+ENTRYPOINT ["sh", "-c", "if [ -n \"${COPY_ARTIFACT_TO:-}\" ]; then mkdir -p \"$(dirname \"$COPY_ARTIFACT_TO\")\" && cp -f /app/app.jar \"$COPY_ARTIFACT_TO\"; fi; exec java $JAVA_OPTS -jar /app/app.jar"]

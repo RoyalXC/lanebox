@@ -2,6 +2,10 @@
   "use strict";
 
   var TOKEN_KEY = "lanebox_api_token_v1";
+  var currentBaseDomain = "";
+  var logsState = { service: "", tag: "" };
+  var xxlState = { service: "", tag: "", runId: 0, pollTimer: null };
+  var smokeState = { tag: "" };
 
   function el(tag, className, text) {
     var node = document.createElement(tag);
@@ -22,6 +26,19 @@
     try {
       if (tok) localStorage.setItem(TOKEN_KEY, tok);
       else localStorage.removeItem(TOKEN_KEY);
+    } catch (e) {}
+  }
+
+  function absorbQueryToken() {
+    try {
+      var u = new URL(location.href);
+      var qTok = String(u.searchParams.get("token") || "").trim();
+      if (qTok) {
+        setToken(qTok);
+        u.searchParams.delete("token");
+        var clean = u.pathname + (u.searchParams.toString() ? "?" + u.searchParams.toString() : "") + u.hash;
+        window.history.replaceState({}, document.title, clean);
+      }
     } catch (e) {}
   }
 
@@ -53,6 +70,318 @@
       banner.hidden = false;
       banner.textContent = msg;
     }
+  }
+
+  function laneEntryUrl(ln) {
+    if (currentBaseDomain === "localhost" && ln && ln.tag) {
+      return "http://" + ln.tag + ".localhost:8088/";
+    }
+    return (ln && ln.url) || "#";
+  }
+
+  function statusBadgeClass(meta) {
+    if (meta && meta.sleeping) return "badge warn";
+    var st = String((meta && meta.container_status) || "").toLowerCase();
+    if (st.indexOf("up") === 0) return "badge ok";
+    return "badge err";
+  }
+
+  function stopXxlPoll() {
+    if (xxlState.pollTimer) {
+      clearTimeout(xxlState.pollTimer);
+      xxlState.pollTimer = null;
+    }
+  }
+
+  function openLogsModal(service, tag) {
+    var dlg = document.getElementById("logs-dialog");
+    if (!dlg) return;
+    logsState.service = service;
+    logsState.tag = tag;
+    var pill = document.getElementById("logs-target-pill");
+    if (pill) pill.textContent = service + " · " + tag;
+    var sumBox = document.getElementById("logs-summary-box");
+    if (sumBox) {
+      sumBox.hidden = true;
+      sumBox.textContent = "";
+    }
+    var lvl = document.getElementById("logs-level");
+    if (lvl) lvl.value = "";
+    var qry = document.getElementById("logs-query");
+    if (qry) qry.value = "";
+    dlg.showModal();
+    fetchDialogLogs();
+  }
+
+  function fetchDialogLogs() {
+    var pre = document.getElementById("logs-pre");
+    if (!pre || !logsState.service || !logsState.tag) return;
+    var lvl = (document.getElementById("logs-level") || {}).value || "";
+    var kw = String((document.getElementById("logs-query") || {}).value || "").trim();
+    pre.textContent = "Fetching logs...";
+    var url =
+      "/api/v1/logs/" +
+      encodeURIComponent(logsState.service) +
+      "/" +
+      encodeURIComponent(logsState.tag) +
+      "?lines=120" +
+      (lvl ? "&level=" + encodeURIComponent(lvl) : "") +
+      (kw ? "&q=" + encodeURIComponent(kw) : "");
+    apiFetch(url)
+      .then(function (d) {
+        pre.textContent = d.logs || "(no matching log lines)";
+      })
+      .catch(function (err) {
+        pre.textContent = "Log fetch failed: " + err.message;
+      });
+  }
+
+  function fetchDialogLogSummary() {
+    var sumBox = document.getElementById("logs-summary-box");
+    if (!sumBox || !logsState.service || !logsState.tag) return;
+    sumBox.hidden = false;
+    sumBox.textContent = "Computing log summary...";
+    apiFetch(
+      "/api/v1/logs/" + encodeURIComponent(logsState.service) + "/" + encodeURIComponent(logsState.tag) + "/summary"
+    )
+      .then(function (d) {
+        sumBox.textContent = "";
+        var head = el(
+          "div",
+          "",
+          "Container: " + (d.container || "-") + " · Errors: " + (d.error_count || 0) + " · Warns: " + (d.warn_count || 0)
+        );
+        sumBox.appendChild(head);
+        var tops = Array.isArray(d.top_errors) ? d.top_errors : [];
+        if (!tops.length) {
+          sumBox.appendChild(el("div", "lane-meta", "No ERROR signatures found in recent log tail."));
+        } else {
+          tops.slice(0, 5).forEach(function (t) {
+            sumBox.appendChild(el("code", "", "[" + (t.count || 1) + "x] " + (t.signature || "")));
+          });
+        }
+      })
+      .catch(function (err) {
+        sumBox.textContent = "Summary error: " + err.message;
+      });
+  }
+
+  function renderXxlChips(handlers) {
+    var box = document.getElementById("xxl-handlers-list");
+    var inp = document.getElementById("xxl-handler-input");
+    if (!box) return;
+    box.textContent = "";
+    if (!handlers || !handlers.length) {
+      box.appendChild(el("div", "lane-meta", "No @XxlJob handlers discovered."));
+      return;
+    }
+    var cur = inp ? inp.value.trim() : "";
+    handlers.forEach(function (h) {
+      var chip = el("button", "chip" + (cur === h.handler ? " active" : ""), "");
+      chip.type = "button";
+      chip.appendChild(el("strong", "", h.handler || ""));
+      chip.appendChild(el("span", "lane-meta", (h.simple_class ? h.simple_class + "." : "") + (h.method || "")));
+      chip.addEventListener("click", function () {
+        if (inp) inp.value = h.handler || "";
+        Array.prototype.forEach.call(box.children, function (c) {
+          c.classList.remove("active");
+        });
+        chip.classList.add("active");
+      });
+      box.appendChild(chip);
+    });
+  }
+
+  function renderXxlRuns(runs) {
+    var box = document.getElementById("xxl-runs-list");
+    if (!box) return;
+    box.textContent = "";
+    if (!runs || !runs.length) {
+      box.appendChild(el("div", "lane-meta", "No recent runs recorded."));
+      return;
+    }
+    runs.slice(0, 8).forEach(function (r) {
+      var chip = el("button", "chip" + (Number(r.run_id) === xxlState.runId ? " active" : ""), "");
+      chip.type = "button";
+      chip.appendChild(el("span", "", "#" + r.run_id + " · " + (r.handler || "")));
+      var stCls = r.status === "succeeded" ? "badge ok" : r.status === "running" ? "badge warn" : "badge err";
+      chip.appendChild(el("span", stCls, r.status || "-"));
+      chip.addEventListener("click", function () {
+        stopXxlPoll();
+        xxlState.runId = Number(r.run_id || 0);
+        var inp = document.getElementById("xxl-handler-input");
+        if (inp && r.handler) inp.value = r.handler;
+        if (xxlState.runId > 0) pollXxlRunLog(xxlState.runId, 1, true);
+      });
+      box.appendChild(chip);
+    });
+  }
+
+  function loadXxlHandlers() {
+    if (!xxlState.service || !xxlState.tag) return;
+    stopXxlPoll();
+    var execPill = document.getElementById("xxl-exec-pill");
+    var inp = document.getElementById("xxl-handler-input");
+    if (execPill) {
+      execPill.className = "badge";
+      execPill.textContent = "probing...";
+    }
+    apiFetch("/api/v1/xxl/" + encodeURIComponent(xxlState.service) + "/" + encodeURIComponent(xxlState.tag) + "/handlers")
+      .then(function (d) {
+        var ex = d.executor || {};
+        if (execPill) {
+          execPill.className = ex.online ? "badge ok" : "badge err";
+          execPill.textContent = ex.online ? "online :" + ex.port : "offline";
+        }
+        if (inp && !inp.value && d.handlers && d.handlers.length) {
+          inp.value = d.handlers[0].handler || "";
+        }
+        renderXxlChips(d.handlers || []);
+        renderXxlRuns(d.recent_runs || []);
+      })
+      .catch(function (err) {
+        if (execPill) {
+          execPill.className = "badge err";
+          execPill.textContent = "error: " + err.message;
+        }
+      });
+  }
+
+  function pollXxlRunLog(runId, fromLine, reset) {
+    var dlg = document.getElementById("xxl-dialog");
+    if (!dlg || !dlg.open || runId !== xxlState.runId) return;
+    var pre = document.getElementById("xxl-log-pre");
+    var pill = document.getElementById("xxl-run-pill");
+    var title = document.getElementById("xxl-run-title");
+    apiFetch(
+      "/api/v1/xxl/" +
+        encodeURIComponent(xxlState.service) +
+        "/" +
+        encodeURIComponent(xxlState.tag) +
+        "/runs/" +
+        encodeURIComponent(String(runId)) +
+        "/log?from_line=" +
+        encodeURIComponent(String(fromLine))
+    )
+      .then(function (d) {
+        if (!dlg.open || runId !== xxlState.runId) return;
+        var r = d.run || {};
+        var st = r.status || "running";
+        if (pill) {
+          pill.className = st === "succeeded" ? "badge ok" : st === "running" ? "badge warn" : "badge err";
+          pill.textContent = st;
+        }
+        if (title) {
+          title.textContent = "run #" + runId + (r.handler ? " · " + r.handler : "") + (r.handle_code ? " · code=" + r.handle_code : "");
+        }
+        if (pre) {
+          if (reset) pre.textContent = d.log_content || "";
+          else if (d.log_content) pre.textContent += (pre.textContent ? "\n" : "") + d.log_content;
+        }
+        if (!d.is_end && st === "running") {
+          xxlState.pollTimer = setTimeout(function () {
+            pollXxlRunLog(runId, Number(d.next_from_line || fromLine), false);
+          }, 1500);
+        } else {
+          apiFetch("/api/v1/xxl/" + encodeURIComponent(xxlState.service) + "/" + encodeURIComponent(xxlState.tag) + "/handlers")
+            .then(function (hd) {
+              renderXxlRuns(hd.recent_runs || []);
+            })
+            .catch(function () {});
+        }
+      })
+      .catch(function (err) {
+        if (pre) pre.textContent += "\n[poll error] " + err.message;
+      });
+  }
+
+  function openXxlModal(service, tag) {
+    var dlg = document.getElementById("xxl-dialog");
+    if (!dlg) return;
+    stopXxlPoll();
+    xxlState.service = service;
+    xxlState.tag = tag;
+    xxlState.runId = 0;
+    var pill = document.getElementById("xxl-target-pill");
+    if (pill) pill.textContent = service + " · " + tag;
+    var inp = document.getElementById("xxl-handler-input");
+    if (inp) inp.value = "";
+    var runPill = document.getElementById("xxl-run-pill");
+    if (runPill) {
+      runPill.className = "badge";
+      runPill.textContent = "idle";
+    }
+    var runTitle = document.getElementById("xxl-run-title");
+    if (runTitle) runTitle.textContent = "Select or trigger a handler";
+    var pre = document.getElementById("xxl-log-pre");
+    if (pre) pre.textContent = "Waiting for trigger...";
+    dlg.showModal();
+    loadXxlHandlers();
+  }
+
+  function openSmokeModal(tag) {
+    var dlg = document.getElementById("smoke-dialog");
+    if (!dlg) return;
+    smokeState.tag = tag;
+    var pill = document.getElementById("smoke-tag-pill");
+    if (pill) pill.textContent = tag;
+    var metaBox = document.getElementById("smoke-meta");
+    if (metaBox) {
+      metaBox.hidden = true;
+      metaBox.textContent = "";
+    }
+    var pre = document.getElementById("smoke-pre");
+    if (pre) pre.textContent = "Click \"Run Smoke\" to probe through the edge ingress...";
+    dlg.showModal();
+  }
+
+  function runDialogSmoke() {
+    if (!smokeState.tag) return;
+    var method = (document.getElementById("smoke-method") || {}).value || "GET";
+    var pathVal = String((document.getElementById("smoke-path") || {}).value || "/").trim() || "/";
+    var metaBox = document.getElementById("smoke-meta");
+    var pre = document.getElementById("smoke-pre");
+    if (pre) pre.textContent = "Probing " + method + " " + pathVal + " ...";
+    apiFetch("/api/v1/smoke", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ tag: smokeState.tag, method: method, path: pathVal })
+    })
+      .then(function (d) {
+        if (metaBox) {
+          metaBox.hidden = false;
+          metaBox.textContent = "";
+          metaBox.appendChild(
+            el(
+              "div",
+              "",
+              "HTTP " +
+                (d.http_status || 0) +
+                " · " +
+                (d.latency_ms || 0) +
+                " ms · Host: " +
+                (d.host || "-") +
+                " · Header: " +
+                (d.lane_header || "X-Lane-Tag") +
+                "=" +
+                (d.tag || "") +
+                (d.trace_id ? " · Trace: " + d.trace_id : "")
+            )
+          );
+        }
+        var raw = d.body_preview || "(empty response body)";
+        try {
+          raw = JSON.stringify(JSON.parse(raw), null, 2);
+        } catch (e) {}
+        if (pre) pre.textContent = raw;
+      })
+      .catch(function (err) {
+        if (metaBox) {
+          metaBox.hidden = false;
+          metaBox.textContent = "Probe error: " + err.message;
+        }
+        if (pre) pre.textContent = err.message;
+      });
   }
 
   function renderOverview(statusData) {
@@ -96,11 +425,32 @@
       head.appendChild(badges);
       card.appendChild(head);
 
+      var href = laneEntryUrl(ln);
+      var urlLink = el("a", "lane-link", href);
+      urlLink.href = href;
+      urlLink.target = "_blank";
+      urlLink.rel = "noopener";
+      card.appendChild(urlLink);
+
+      var bList = Array.isArray(ln.backends) ? ln.backends : [];
+      if (bList.length) {
+        var pillsWrap = el("div", "svc-pills");
+        bList.forEach(function (b) {
+          pillsWrap.appendChild(el("span", "badge", (b.service || "-") + "@" + (b.branch || "lane")));
+        });
+        card.appendChild(pillsWrap);
+      }
+
       card.appendChild(el("div", "lane-meta", "Operators: " + ((ln.operators || []).join(", ") || "-")));
       card.appendChild(el("div", "lane-meta", "Earliest TTL: " + (ln.earliest_expires_at || "-")));
 
       var actions = el("div", "lane-actions");
-      var sleepBtn = el("button", "btn", ln.sleeping_count > 0 && ln.running_count === 0 ? "Wake All" : "Sleep All");
+      var smokeBtn = el("button", "btn sm", "Smoke");
+      smokeBtn.type = "button";
+      smokeBtn.addEventListener("click", function () {
+        openSmokeModal(ln.tag);
+      });
+      var sleepBtn = el("button", "btn sm", ln.sleeping_count > 0 && ln.running_count === 0 ? "Wake All" : "Sleep All");
       sleepBtn.type = "button";
       sleepBtn.addEventListener("click", function () {
         var act = ln.sleeping_count > 0 && ln.running_count === 0 ? "wake" : "sleep";
@@ -114,7 +464,7 @@
             showBanner(act + " failed: " + err.message);
           });
       });
-      var renewBtn = el("button", "btn", "Renew +3d");
+      var renewBtn = el("button", "btn sm", "Renew +3d");
       renewBtn.type = "button";
       renewBtn.addEventListener("click", function () {
         apiFetch("/api/v1/lanes/" + encodeURIComponent(ln.tag) + "/renew", {
@@ -127,6 +477,7 @@
             showBanner("Renew failed: " + err.message);
           });
       });
+      actions.appendChild(smokeBtn);
       actions.appendChild(sleepBtn);
       actions.appendChild(renewBtn);
       card.appendChild(actions);
@@ -143,7 +494,7 @@
     if (!list.length) {
       var emptyTr = document.createElement("tr");
       var emptyTd = el("td", "lane-meta", "No backend instances registered.");
-      emptyTd.colSpan = 6;
+      emptyTd.colSpan = 7;
       emptyTr.appendChild(emptyTd);
       tbody.appendChild(emptyTr);
       return;
@@ -154,10 +505,48 @@
       var tagTd = document.createElement("td");
       tagTd.appendChild(el("code", "", b.tag || "-"));
       tr.appendChild(tagTd);
-      tr.appendChild(el("td", "", b.sleeping ? "sleeping" : (b.container_status || "-")));
-      tr.appendChild(el("td", "", b.jvm_xmx || (xmxDefaults && xmxDefaults[b.service]) || "1024m"));
+
+      var stTd = document.createElement("td");
+      stTd.appendChild(el("span", statusBadgeClass(b), b.sleeping ? "sleeping" : (b.container_status || "-")));
+      tr.appendChild(stTd);
+
+      var xmxTd = document.createElement("td");
+      xmxTd.appendChild(el("code", "", b.jvm_xmx || (xmxDefaults && xmxDefaults[b.service]) || "1024m"));
+      tr.appendChild(xmxTd);
+
       tr.appendChild(el("td", "", (b.branch || "-") + " (" + (b.commit || "-") + ")"));
       tr.appendChild(el("td", "", b.expires_at || "-"));
+
+      var actTd = el("td", "row-actions");
+      var logsBtn = el("button", "btn sm", "Logs");
+      logsBtn.type = "button";
+      logsBtn.addEventListener("click", function () {
+        openLogsModal(b.service, b.tag);
+      });
+      var xxlBtn = el("button", "btn sm", "XXL-JOB");
+      xxlBtn.type = "button";
+      xxlBtn.addEventListener("click", function () {
+        openXxlModal(b.service, b.tag);
+      });
+      var sleepBtn = el("button", "btn sm", b.sleeping ? "Wake" : "Sleep");
+      sleepBtn.type = "button";
+      sleepBtn.addEventListener("click", function () {
+        var act = b.sleeping ? "wake" : "sleep";
+        apiFetch("/api/v1/services/" + encodeURIComponent(b.service) + "/" + encodeURIComponent(b.tag) + "/" + act, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({})
+        })
+          .then(loadAll)
+          .catch(function (err) {
+            showBanner(act + " failed: " + err.message);
+          });
+      });
+      actTd.appendChild(logsBtn);
+      actTd.appendChild(xxlBtn);
+      actTd.appendChild(sleepBtn);
+      tr.appendChild(actTd);
+
       tbody.appendChild(tr);
     });
   }
@@ -183,7 +572,10 @@
       tr.appendChild(idTd);
       tr.appendChild(el("td", "", (j.kind || "-") + " " + (j.service || "-")));
       tr.appendChild(el("td", "", (j.tag || "-") + " / " + (j.branch || "-")));
-      tr.appendChild(el("td", "", (j.status || "-") + (j.stage ? " (" + j.stage + ")" : "")));
+      var stTd = document.createElement("td");
+      var stCls = j.status === "succeeded" ? "badge ok" : j.status === "failed" ? "badge err" : "badge warn";
+      stTd.appendChild(el("span", stCls, (j.status || "-") + (j.stage ? " (" + j.stage + ")" : "")));
+      tr.appendChild(stTd);
       tr.appendChild(el("td", "", j.operator || "-"));
       tr.appendChild(el("td", "", j.updated_at || "-"));
       tbody.appendChild(tr);
@@ -198,7 +590,9 @@
       var tr = document.createElement("tr");
       tr.appendChild(el("td", "", a.ts || "-"));
       tr.appendChild(el("td", "", a.operator || "-"));
-      tr.appendChild(el("td", "", a.action || "-"));
+      var actTd = document.createElement("td");
+      actTd.appendChild(el("code", "", a.action || "-"));
+      tr.appendChild(actTd);
       tr.appendChild(el("td", "", a.target || "-"));
       tr.appendChild(el("td", "", a.tag || "-"));
       tr.appendChild(el("td", "", a.detail || "-"));
@@ -210,6 +604,7 @@
     showBanner("");
     apiFetch("/api/v1/health")
       .then(function (h) {
+        currentBaseDomain = String(h.base_domain || "").trim().toLowerCase();
         var proj = document.getElementById("project-pill");
         var hdr = document.getElementById("header-pill");
         if (proj) proj.textContent = h.project + " · " + h.base_domain;
@@ -247,6 +642,7 @@
   }
 
   document.addEventListener("DOMContentLoaded", function () {
+    absorbQueryToken();
     var tokenInput = document.getElementById("token-input");
     if (tokenInput) tokenInput.value = getToken();
     document.getElementById("save-token-btn")?.addEventListener("click", function () {
@@ -254,6 +650,74 @@
       loadAll();
     });
     document.getElementById("refresh-btn")?.addEventListener("click", loadAll);
+
+    var logsDlg = document.getElementById("logs-dialog");
+    document.getElementById("logs-close-btn")?.addEventListener("click", function () { logsDlg?.close(); });
+    document.getElementById("logs-fetch-btn")?.addEventListener("click", fetchDialogLogs);
+    document.getElementById("logs-level")?.addEventListener("change", fetchDialogLogs);
+    document.getElementById("logs-summary-btn")?.addEventListener("click", fetchDialogLogSummary);
+
+    var xxlDlg = document.getElementById("xxl-dialog");
+    xxlDlg?.addEventListener("close", stopXxlPoll);
+    document.getElementById("xxl-close-btn")?.addEventListener("click", function () { xxlDlg?.close(); });
+    document.getElementById("xxl-refresh-btn")?.addEventListener("click", loadXxlHandlers);
+    document.getElementById("xxl-trigger-btn")?.addEventListener("click", function () {
+      stopXxlPoll();
+      var handlerVal = String((document.getElementById("xxl-handler-input") || {}).value || "").trim();
+      var paramsVal = String((document.getElementById("xxl-params-input") || {}).value || "");
+      var pre = document.getElementById("xxl-log-pre");
+      var pill = document.getElementById("xxl-run-pill");
+      if (pill) {
+        pill.className = "badge warn";
+        pill.textContent = "triggering";
+      }
+      apiFetch("/api/v1/xxl/" + encodeURIComponent(xxlState.service) + "/" + encodeURIComponent(xxlState.tag) + "/trigger", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ handler: handlerVal, params: paramsVal })
+      })
+        .then(function (d) {
+          var run = d.run || {};
+          xxlState.runId = Number(run.run_id || 0);
+          if (pre) pre.textContent = "Triggered run #" + xxlState.runId + "...\n";
+          if (xxlState.runId > 0) pollXxlRunLog(xxlState.runId, 1, true);
+        })
+        .catch(function (err) {
+          if (pill) {
+            pill.className = "badge err";
+            pill.textContent = "failed";
+          }
+          if (pre) pre.textContent = "Trigger failed: " + err.message;
+        });
+    });
+    document.getElementById("xxl-kill-btn")?.addEventListener("click", function () {
+      stopXxlPoll();
+      var handlerVal = String((document.getElementById("xxl-handler-input") || {}).value || "").trim();
+      var pre = document.getElementById("xxl-log-pre");
+      apiFetch("/api/v1/xxl/" + encodeURIComponent(xxlState.service) + "/" + encodeURIComponent(xxlState.tag) + "/kill", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ handler: handlerVal, run_id: xxlState.runId })
+      })
+        .then(function () {
+          if (xxlState.runId > 0) pollXxlRunLog(xxlState.runId, 1, true);
+        })
+        .catch(function (err) {
+          if (pre) pre.textContent = "Kill failed: " + err.message;
+        });
+    });
+
+    var smokeDlg = document.getElementById("smoke-dialog");
+    document.getElementById("smoke-close-btn")?.addEventListener("click", function () { smokeDlg?.close(); });
+    document.getElementById("smoke-run-btn")?.addEventListener("click", runDialogSmoke);
+    document.querySelectorAll(".smoke-preset").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        var inp = document.getElementById("smoke-path");
+        if (inp) inp.value = btn.getAttribute("data-path") || "/";
+        runDialogSmoke();
+      });
+    });
+
     loadAll();
   });
 })();

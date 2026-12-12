@@ -5,13 +5,21 @@ services:
     volumes:
       - ../..:/workspace
       - demo-state:/data
+      - demo-logs:/logs:ro
+      - demo-artifacts:/shared-artifacts:ro
     environment:
       LANEBOX_ADMIN_TOKEN: demo-admin-token
       PYTHONPATH: /workspace
     command: >
-      python3 -m lanebox serve
+      sh -c "python3 examples/spring-cloud-demo/seed_demo.py
+      --data-dir /data
+      --order-host demo-order-service-feat-order
+      --order-port 8081
+      --artifact-path /shared-artifacts/demo-order-service.jar
+      --log-file /logs/demo-order-service-feat-order.log
+      && exec python3 -m lanebox serve
       --config examples/spring-cloud-demo/lanebox.demo.yaml
-      --host 0.0.0.0 --port 18099 --data-dir /data
+      --host 0.0.0.0 --port 18099 --data-dir /data"
     ports:
       - "18099:18099"
 
@@ -39,8 +47,13 @@ services:
       dockerfile: examples/spring-cloud-demo/Dockerfile.java
       args:
         MODULE: demo-order-service
+    volumes:
+      - demo-logs:/logs
+      - demo-artifacts:/shared-artifacts
     environment:
       LANEBOX_TAG: feat-order
+      LOGGING_FILE_NAME: /logs/demo-order-service-feat-order.log
+      COPY_ARTIFACT_TO: /shared-artifacts/demo-order-service.jar
 
   demo-gateway:
     build:
@@ -66,3 +79,5 @@ services:
 
 volumes:
   demo-state:
+  demo-logs:
+  demo-artifacts:

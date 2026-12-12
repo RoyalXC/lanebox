@@ -68,6 +68,7 @@
               <th>Xmx</th>
               <th>Branch / Commit</th>
               <th>Expires</th>
+              <th>Actions</th>
             </tr>
           </thead>
           <tbody id="backend-tbody"></tbody>
@@ -117,6 +118,95 @@
         </table>
       </div>
     </section>
+
+    <dialog id="logs-dialog" class="modal-dialog" aria-labelledby="logs-dialog-title">
+      <div class="dialog-head">
+        <div class="dialog-head-left">
+          <h3 id="logs-dialog-title">Service Logs</h3>
+          <span id="logs-target-pill" class="meta-pill">-</span>
+        </div>
+        <button id="logs-close-btn" class="btn sm" type="button">Close</button>
+      </div>
+      <div class="dialog-body">
+        <div class="dialog-toolbar">
+          <select id="logs-level" class="input" aria-label="Log level filter">
+            <option value="">All Levels</option>
+            <option value="ERROR">ERROR</option>
+            <option value="WARN">WARN</option>
+          </select>
+          <input id="logs-query" class="input" type="text" placeholder="Filter keyword...">
+          <button id="logs-fetch-btn" class="btn primary" type="button">Fetch</button>
+          <button id="logs-summary-btn" class="btn" type="button">Summary</button>
+        </div>
+        <div id="logs-summary-box" class="summary-box" hidden></div>
+        <pre id="logs-pre" class="log-pre">Loading logs...</pre>
+      </div>
+    </dialog>
+
+    <dialog id="xxl-dialog" class="modal-dialog" aria-labelledby="xxl-dialog-title">
+      <div class="dialog-head">
+        <div class="dialog-head-left">
+          <h3 id="xxl-dialog-title">XXL-JOB Direct Trigger</h3>
+          <span id="xxl-target-pill" class="meta-pill">-</span>
+          <span id="xxl-exec-pill" class="badge">probing...</span>
+        </div>
+        <div class="dialog-toolbar">
+          <button id="xxl-refresh-btn" class="btn sm" type="button">Refresh</button>
+          <button id="xxl-close-btn" class="btn sm" type="button">Close</button>
+        </div>
+      </div>
+      <div class="dialog-body">
+        <div class="dialog-split">
+          <div class="dialog-col">
+            <div class="section-lbl">Discovered @XxlJob Handlers</div>
+            <div id="xxl-handlers-list" class="chip-list"></div>
+            <input id="xxl-handler-input" class="input" type="text" placeholder="@XxlJob handler name">
+            <textarea id="xxl-params-input" class="input" rows="3" placeholder="executorParams (optional JSON or text)"></textarea>
+            <div class="dialog-toolbar">
+              <button id="xxl-trigger-btn" class="btn primary" type="button">Trigger</button>
+              <button id="xxl-kill-btn" class="btn danger" type="button">Kill</button>
+            </div>
+            <div class="section-lbl">Recent Runs</div>
+            <div id="xxl-runs-list" class="chip-list"></div>
+          </div>
+          <div class="dialog-col">
+            <div class="dialog-toolbar">
+              <span id="xxl-run-pill" class="badge">idle</span>
+              <span id="xxl-run-title" class="lane-meta">Select or trigger a handler</span>
+            </div>
+            <pre id="xxl-log-pre" class="log-pre">Waiting for trigger...</pre>
+          </div>
+        </div>
+      </div>
+    </dialog>
+
+    <dialog id="smoke-dialog" class="modal-dialog" aria-labelledby="smoke-dialog-title">
+      <div class="dialog-head">
+        <div class="dialog-head-left">
+          <h3 id="smoke-dialog-title">Ingress Smoke Probe</h3>
+          <span id="smoke-tag-pill" class="meta-pill">-</span>
+        </div>
+        <button id="smoke-close-btn" class="btn sm" type="button">Close</button>
+      </div>
+      <div class="dialog-body">
+        <div class="dialog-toolbar">
+          <select id="smoke-method" class="input" aria-label="HTTP method">
+            <option value="GET">GET</option>
+            <option value="POST">POST</option>
+          </select>
+          <input id="smoke-path" class="input" type="text" value="/api/orders/1001" style="flex: 1; min-width: 220px;" placeholder="/api/...">
+          <button id="smoke-run-btn" class="btn primary" type="button">Run Smoke</button>
+        </div>
+        <div class="dialog-toolbar">
+          <span class="lane-meta">Quick paths:</span>
+          <button class="btn sm smoke-preset" type="button" data-path="/">/</button>
+          <button class="btn sm smoke-preset" type="button" data-path="/api/orders/1001">/api/orders/1001</button>
+          <button class="btn sm smoke-preset" type="button" data-path="/api/users/42">/api/users/42</button>
+        </div>
+        <div id="smoke-meta" class="summary-box" hidden></div>
+        <pre id="smoke-pre" class="log-pre">Click "Run Smoke" to probe through the edge ingress...</pre>
+      </div>
+    </dialog>
   </div>
 
   <script src="/assets/js/theme.js"></script>
