@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -13,21 +15,31 @@ from typing import Any
 from ..config import ClusterNodeConfig, LaneBoxConfig
 
 _MEM_AVAIL_RE = re.compile(r"^MemAvailable:\s*(\d+)\s*kB", re.M)
+_MEM_TOTAL_RE = re.compile(r"^MemTotal:\s*(\d+)\s*kB", re.M)
 _VM_PAGE_SIZE_RE = re.compile(r"page size of (\d+) bytes", re.I)
 _VM_STAT_LINE_RE = re.compile(r"^Pages\s+(free|inactive|speculative):\s*(\d+)", re.M)
 
 
 def _read_local_free_mem_mb(fallback_mb: int) -> int:
+    return int(_read_local_system_metrics(fallback_mb)["mem_available_mb"])
+
+
+def _read_local_system_metrics(fallback_avail_mb: int) -> dict[str, Any]:
+    mem_avail_mb = int(fallback_avail_mb)
+    mem_total_mb = 0
     proc_mem = Path("/proc/meminfo")
     if proc_mem.is_file():
         try:
             text = proc_mem.read_text(encoding="utf-8", errors="replace")
-            m = _MEM_AVAIL_RE.search(text)
-            if m:
-                return max(0, int(m.group(1)) // 1024)
+            m_avail = _MEM_AVAIL_RE.search(text)
+            if m_avail:
+                mem_avail_mb = max(0, int(m_avail.group(1)) // 1024)
+            m_tot = _MEM_TOTAL_RE.search(text)
+            if m_tot:
+                mem_total_mb = max(0, int(m_tot.group(1)) // 1024)
         except OSError:
             pass
-    if sys.platform == "darwin":
+    elif sys.platform == "darwin":
         try:
             vm = subprocess.run(["vm_stat"], capture_output=True, text=True, timeout=3, check=False)
             if vm.returncode == 0 and vm.stdout:
@@ -35,10 +47,43 @@ def _read_local_free_mem_mb(fallback_mb: int) -> int:
                 page_size = int(ps_m.group(1)) if ps_m else 4096
                 pages = sum(int(m.group(2)) for m in _VM_STAT_LINE_RE.finditer(vm.stdout))
                 if pages > 0:
-                    return max(0, (pages * page_size) // (1024 * 1024))
+                    mem_avail_mb = max(0, (pages * page_size) // (1024 * 1024))
         except Exception:
             pass
-    return int(fallback_mb)
+        try:
+            hw = subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True, timeout=2, check=False)
+            if hw.returncode == 0 and hw.stdout.strip().isdigit():
+                mem_total_mb = max(0, int(hw.stdout.strip()) // (1024 * 1024))
+        except Exception:
+            pass
+
+    disk_total_gb = 0.0
+    disk_used_gb = 0.0
+    disk_free_gb = 0.0
+    try:
+        du = shutil.disk_usage("/")
+        disk_total_gb = round(du.total / (1024**3), 1)
+        disk_used_gb = round(du.used / (1024**3), 1)
+        disk_free_gb = round(du.free / (1024**3), 1)
+    except OSError:
+        pass
+
+    cpu_cores = os.cpu_count() or 1
+    load1 = 0.0
+    try:
+        load1 = round(float(os.getloadavg()[0]), 2)
+    except (AttributeError, OSError):
+        load1 = 0.0
+
+    return {
+        "mem_available_mb": mem_avail_mb,
+        "mem_total_mb": mem_total_mb,
+        "disk_total_gb": disk_total_gb,
+        "disk_used_gb": disk_used_gb,
+        "disk_free_gb": disk_free_gb,
+        "cpu_cores": cpu_cores,
+        "load1": load1,
+    }
 
 
 class NodeScheduler:
@@ -52,14 +97,21 @@ class NodeScheduler:
         self._cache_ts: float = 0.0
 
     def probe_node(self, node: ClusterNodeConfig, runtime: Any = None) -> dict[str, Any]:
-        """Collect free memory (MB) and running `lanebox-*` container count for one node."""
+        """Collect free memory (MB), host telemetry, and running container count for one node."""
         min_mb = self.cfg.cluster.min_free_mem_mb
+        prefix = str(self.cfg.cluster.container_prefix or "lanebox").strip() or "lanebox"
         base_snap: dict[str, Any] = {
             "node_id": node.id,
             "mode": node.mode,
             "ip": node.ip,
             "healthy": True,
             "mem_available_mb": min_mb,
+            "mem_total_mb": 0,
+            "disk_total_gb": 0.0,
+            "disk_used_gb": 0.0,
+            "disk_free_gb": 0.0,
+            "cpu_cores": 1,
+            "load1": 0.0,
             "container_count": 0,
             "max_containers": node.max_containers,
             "min_free_mem_mb": min_mb,
@@ -74,7 +126,15 @@ class NodeScheduler:
             script = (
                 "awk '/^MemAvailable:/{print int($2/1024)}' /proc/meminfo; "
                 "echo '---'; "
-                "(docker ps -q --filter name=^lanebox- 2>/dev/null | wc -l) || echo 0"
+                f"(docker ps -q --filter name=^{prefix}- 2>/dev/null | wc -l) || echo 0; "
+                "echo '---'; "
+                "awk '/^MemTotal:/{print int($2/1024)}' /proc/meminfo; "
+                "echo '---'; "
+                "df -Pk / | awk 'NR==2{print $2,$3,$4}'; "
+                "echo '---'; "
+                "(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1); "
+                "echo '---'; "
+                "(cut -d' ' -f1 /proc/loadavg 2>/dev/null || echo 0)"
             )
             try:
                 proc = runtime.run_on_node(node, ["sh", "-c", script], timeout=6)
@@ -97,11 +157,35 @@ class NodeScheduler:
                     base_snap["container_count"] = int(parts[1].strip().splitlines()[0])
             except ValueError:
                 pass
+            try:
+                if len(parts) > 2 and parts[2].strip():
+                    base_snap["mem_total_mb"] = int(parts[2].strip().splitlines()[0])
+            except ValueError:
+                pass
+            try:
+                if len(parts) > 3 and parts[3].strip():
+                    cols = parts[3].strip().splitlines()[0].split()
+                    if len(cols) >= 3:
+                        kb_per_gb = 1024.0 * 1024.0
+                        base_snap["disk_total_gb"] = round(int(cols[0]) / kb_per_gb, 1)
+                        base_snap["disk_used_gb"] = round(int(cols[1]) / kb_per_gb, 1)
+                        base_snap["disk_free_gb"] = round(int(cols[2]) / kb_per_gb, 1)
+            except (ValueError, IndexError):
+                pass
+            try:
+                if len(parts) > 4 and parts[4].strip():
+                    base_snap["cpu_cores"] = max(1, int(parts[4].strip().splitlines()[0]))
+            except ValueError:
+                pass
+            try:
+                if len(parts) > 5 and parts[5].strip():
+                    base_snap["load1"] = round(float(parts[5].strip().splitlines()[0]), 2)
+            except ValueError:
+                pass
             return base_snap
 
-        # Local node probe: read OS free RAM + count local containers matching container_prefix.
-        base_snap["mem_available_mb"] = _read_local_free_mem_mb(min_mb)
-        prefix = str(self.cfg.cluster.container_prefix or "lanebox").strip() or "lanebox"
+        # Local node probe: read OS free/total RAM, disk, CPU, load & matching container count.
+        base_snap.update(_read_local_system_metrics(min_mb))
         try:
             if runtime is not None:
                 proc = runtime.run_on_node(node, ["docker", "ps", "-q", "--filter", f"name=^{prefix}-"], timeout=4)

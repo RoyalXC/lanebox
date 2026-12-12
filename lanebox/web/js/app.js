@@ -4,10 +4,16 @@
   var TOKEN_KEY = "lanebox_api_token_v1";
   var currentBaseDomain = "";
   var configuredServices = { backend: [], frontend: [] };
-  var logsState = { service: "", tag: "" };
-  var xxlState = { service: "", tag: "", runId: 0, pollTimer: null };
+  var lastStatusData = null;
+
+  var logsState = { service: "", tag: "", streamCtrl: null, streaming: false };
+  var jobState = { jobId: "", streamCtrl: null };
+  var xxlState = { service: "", tag: "", runId: 0, pollTimer: null, handlers: [] };
   var smokeState = { tag: "" };
   var configState = { service: "", tag: "" };
+
+  var jobsPager = { page: 1, pageSize: 10, q: "", status: "", operator: "" };
+  var auditPager = { page: 1, pageSize: 10, q: "", action: "", operator: "" };
 
   function el(tag, className, text) {
     var node = document.createElement(tag);
@@ -74,6 +80,98 @@
     }
   }
 
+  function showToast(msg, kind) {
+    var region = document.getElementById("toast-region");
+    if (!region || !msg) return;
+    var node = el("div", "toast" + (kind ? " " + kind : ""), msg);
+    region.appendChild(node);
+    setTimeout(function () {
+      node.remove();
+    }, 3200);
+  }
+
+  function copyText(text, label) {
+    if (!text) return;
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(function () {
+        showToast((label || "Text") + " copied to clipboard", "ok");
+      }).catch(function () {});
+    }
+  }
+
+  function setupDialogLightDismissPolyfill() {
+    if ("closedBy" in HTMLDialogElement.prototype) return;
+    var outside = function (e, dlg) {
+      var r = dlg.getBoundingClientRect();
+      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+    };
+    document.querySelectorAll('dialog[closedby="any"]').forEach(function (dlg) {
+      var pressedOutside = false;
+      dlg.addEventListener("pointerdown", function (e) {
+        pressedOutside = dlg.open && outside(e, dlg);
+      });
+      dlg.addEventListener("pointerup", function (e) {
+        if (pressedOutside && dlg.open && outside(e, dlg)) {
+          dlg.close();
+        }
+        pressedOutside = false;
+      });
+    });
+  }
+
+  function streamSse(url, callbacks) {
+    var ctrl = new AbortController();
+    var headers = { Accept: "text/event-stream" };
+    var tok = getToken();
+    if (tok) headers["Authorization"] = "Bearer " + tok;
+    fetch(url, { headers: headers, signal: ctrl.signal })
+      .then(function (resp) {
+        if (!resp.ok || !resp.body) {
+          throw new Error("HTTP " + resp.status);
+        }
+        var reader = resp.body.getReader();
+        var decoder = new TextDecoder();
+        var buf = "";
+        function pump() {
+          return reader.read().then(function (res) {
+            if (res.done) {
+              if (callbacks.onDone) callbacks.onDone();
+              return;
+            }
+            buf += decoder.decode(res.value, { stream: true });
+            var frames = buf.split("\n\n");
+            buf = frames.pop() || "";
+            frames.forEach(function (frame) {
+              var evName = "message";
+              var dataLines = [];
+              frame.split("\n").forEach(function (line) {
+                if (line.indexOf("event:") === 0) {
+                  evName = line.slice(6).trim();
+                } else if (line.indexOf("data:") === 0) {
+                  dataLines.push(line.slice(5).trim());
+                }
+              });
+              if (dataLines.length && callbacks.onEvent) {
+                var raw = dataLines.join("\n");
+                var parsed = raw;
+                try {
+                  parsed = JSON.parse(raw);
+                } catch (e) {}
+                callbacks.onEvent(evName, parsed);
+              }
+            });
+            return pump();
+          });
+        }
+        return pump();
+      })
+      .catch(function (err) {
+        if (err && err.name === "AbortError") return;
+        if (callbacks.onError) callbacks.onError(err);
+      });
+    return ctrl;
+  }
+
   function laneEntryUrl(ln) {
     if (currentBaseDomain === "localhost" && ln && ln.tag) {
       return "http://" + ln.tag + ".localhost:8088/";
@@ -88,6 +186,127 @@
     return "badge err";
   }
 
+  function meterClass(pct) {
+    if (pct >= 88) return "meter-fill err";
+    if (pct >= 72) return "meter-fill warn";
+    return "meter-fill";
+  }
+
+  function closeRowPopover() {
+    var pop = document.getElementById("row-action-popover");
+    if (!pop) return;
+    if (typeof pop.hidePopover === "function" && pop.matches(":popover-open")) {
+      try { pop.hidePopover(); } catch (e) {}
+    }
+    pop.removeAttribute("data-open");
+  }
+
+  function openRowActionPopover(triggerBtn, b) {
+    var pop = document.getElementById("row-action-popover");
+    if (!pop) return;
+    closeRowPopover();
+    pop.textContent = "";
+
+    function addBtn(label, cls, onClick) {
+      var item = el("button", cls ? "popover-item " + cls : "popover-item", label);
+      item.type = "button";
+      item.addEventListener("click", function () {
+        closeRowPopover();
+        onClick();
+      });
+      pop.appendChild(item);
+    }
+
+    addBtn("XXL-JOB Direct", "", function () { openXxlModal(b.service, b.tag); });
+    addBtn("Restart Container", "", function () {
+      apiFetch("/api/v1/services/" + encodeURIComponent(b.service) + "/" + encodeURIComponent(b.tag) + "/restart", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({})
+      })
+        .then(function () {
+          showToast("Restarted " + b.service + " [" + b.tag + "]", "ok");
+          loadAll();
+        })
+        .catch(function (err) { showBanner("Restart failed: " + err.message); });
+    });
+    addBtn(b.sleeping ? "Wake Service" : "Sleep Service", "", function () {
+      var act = b.sleeping ? "wake" : "sleep";
+      apiFetch("/api/v1/services/" + encodeURIComponent(b.service) + "/" + encodeURIComponent(b.tag) + "/" + act, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({})
+      })
+        .then(function () {
+          showToast((act === "wake" ? "Woke " : "Slept ") + b.service + " [" + b.tag + "]", "ok");
+          loadAll();
+        })
+        .catch(function (err) { showBanner(act + " failed: " + err.message); });
+    });
+    addBtn("Redeploy...", "", function () {
+      openDeployModal({
+        kind: "backend",
+        service: b.service,
+        branch: b.branch || "",
+        tag: b.tag || "",
+        xmx: b.jvm_xmx || ""
+      });
+    });
+
+    pop.appendChild(el("div", "popover-sep", ""));
+    addBtn("Teardown Instance", "danger", function () {
+      if (!window.confirm("Teardown " + b.service + " (" + b.tag + ")?")) return;
+      apiFetch("/api/v1/services/" + encodeURIComponent(b.service) + "/" + encodeURIComponent(b.tag), { method: "DELETE" })
+        .then(function () {
+          showToast("Torndown " + b.service + " [" + b.tag + "]", "ok");
+          loadAll();
+        })
+        .catch(function (err) { showBanner("Teardown failed: " + err.message); });
+    });
+
+    if (typeof pop.showPopover === "function") {
+      try {
+        pop.showPopover();
+      } catch (e) {
+        pop.setAttribute("data-open", "true");
+      }
+    } else {
+      pop.setAttribute("data-open", "true");
+    }
+
+    var tr = triggerBtn.getBoundingClientRect();
+    var pr = pop.getBoundingClientRect();
+    var popW = pr.width || 180;
+    var popH = pr.height || 200;
+    var left = Math.min(Math.max(8, tr.right - popW), Math.max(8, window.innerWidth - popW - 8));
+    var top = tr.bottom + 6;
+    if (top + popH > window.innerHeight - 10 && tr.top - popH - 6 > 8) {
+      top = tr.top - popH - 6;
+    }
+    pop.style.left = Math.round(left) + "px";
+    pop.style.top = Math.round(top) + "px";
+  }
+
+  function stopLogsStream() {
+    if (logsState.streamCtrl) {
+      logsState.streamCtrl.abort();
+      logsState.streamCtrl = null;
+    }
+    logsState.streaming = false;
+    var btn = document.getElementById("logs-stream-btn");
+    if (btn) {
+      btn.textContent = "Live Stream";
+      btn.className = "btn";
+    }
+  }
+
+  function stopJobStream() {
+    if (jobState.streamCtrl) {
+      jobState.streamCtrl.abort();
+      jobState.streamCtrl = null;
+    }
+  }
+
   function stopXxlPoll() {
     if (xxlState.pollTimer) {
       clearTimeout(xxlState.pollTimer);
@@ -95,7 +314,7 @@
     }
   }
 
-  function populateDeployServices() {
+  function populateDeployServices(preferredService) {
     var kindSel = document.getElementById("deploy-kind");
     var svcSel = document.getElementById("deploy-service");
     var xmxInp = document.getElementById("deploy-xmx");
@@ -115,6 +334,9 @@
         o.textContent = name;
         svcSel.appendChild(o);
       });
+      if (preferredService && list.indexOf(preferredService) >= 0) {
+        svcSel.value = preferredService;
+      }
     }
     if (xmxInp) {
       xmxInp.disabled = kind === "frontend";
@@ -122,10 +344,20 @@
     }
   }
 
-  function openDeployModal() {
+  function openDeployModal(prefill) {
     var dlg = document.getElementById("deploy-dialog");
     if (!dlg) return;
-    populateDeployServices();
+    var kindEl = document.getElementById("deploy-kind");
+    if (kindEl && prefill && prefill.kind) kindEl.value = prefill.kind;
+    populateDeployServices(prefill && prefill.service ? prefill.service : "");
+    var brEl = document.getElementById("deploy-branch");
+    var tagEl = document.getElementById("deploy-tag");
+    var xmxEl = document.getElementById("deploy-xmx");
+    if (prefill) {
+      if (brEl && prefill.branch != null) brEl.value = prefill.branch;
+      if (tagEl && prefill.tag != null) tagEl.value = prefill.tag;
+      if (xmxEl && prefill.xmx != null) xmxEl.value = prefill.xmx;
+    }
     var stBox = document.getElementById("deploy-status-box");
     if (stBox) {
       stBox.hidden = true;
@@ -172,8 +404,21 @@
         var job = d.job || {};
         if (stBox) {
           stBox.hidden = false;
-          stBox.textContent = "Queued " + (job.job_id || "") + " for " + (job.service || service) + " [" + (job.tag || tag || branch) + "].";
+          stBox.textContent = "";
+          var row = el("div", "dialog-toolbar", "");
+          row.appendChild(el("span", "", "Queued " + (job.job_id || "") + " for " + (job.service || service) + " [" + (job.tag || tag || branch) + "]."));
+          if (job.job_id) {
+            var viewBtn = el("button", "btn sm primary", "View Build Log");
+            viewBtn.type = "button";
+            viewBtn.addEventListener("click", function () {
+              document.getElementById("deploy-dialog")?.close();
+              openJobModal(job.job_id);
+            });
+            row.appendChild(viewBtn);
+          }
+          stBox.appendChild(row);
         }
+        showToast("Submitted job " + (job.job_id || ""), "ok");
         loadAll();
       })
       .catch(function (err) {
@@ -211,7 +456,7 @@
           var isRevoked = !!t.revoked_at;
           stTd.appendChild(el("span", isRevoked ? "badge err" : "badge ok", isRevoked ? "revoked" : "active"));
           tr.appendChild(stTd);
-          tr.appendChild(el("td", "", t.created_at || "-"));
+          tr.appendChild(el("td", "tabular", t.created_at || "-"));
           var actTd = document.createElement("td");
           if (!isRevoked) {
             var revBtn = el("button", "btn sm danger", "Revoke");
@@ -222,9 +467,7 @@
                   loadTokensList();
                   loadAll();
                 })
-                .catch(function (err) {
-                  showBanner("Token revoke failed: " + err.message);
-                });
+                .catch(function (err) { showBanner("Token revoke failed: " + err.message); });
             });
             actTd.appendChild(revBtn);
           } else {
@@ -275,11 +518,7 @@
           var copyBtn = el("button", "btn sm", "Copy");
           copyBtn.type = "button";
           copyBtn.addEventListener("click", function () {
-            if (navigator.clipboard && info.token) {
-              navigator.clipboard.writeText(info.token).then(function () {
-                copyBtn.textContent = "Copied";
-              }).catch(function () {});
-            }
+            copyText(info.token || "", "API Token");
           });
           row.appendChild(code);
           row.appendChild(copyBtn);
@@ -299,6 +538,7 @@
   function openLogsModal(service, tag) {
     var dlg = document.getElementById("logs-dialog");
     if (!dlg) return;
+    stopLogsStream();
     logsState.service = service;
     logsState.tag = tag;
     var pill = document.getElementById("logs-target-pill");
@@ -319,6 +559,7 @@
   function fetchDialogLogs() {
     var pre = document.getElementById("logs-pre");
     if (!pre || !logsState.service || !logsState.tag) return;
+    stopLogsStream();
     var lvl = (document.getElementById("logs-level") || {}).value || "";
     var kw = String((document.getElementById("logs-query") || {}).value || "").trim();
     pre.textContent = "Fetching logs...";
@@ -327,16 +568,54 @@
       encodeURIComponent(logsState.service) +
       "/" +
       encodeURIComponent(logsState.tag) +
-      "?lines=120" +
+      "?lines=160" +
       (lvl ? "&level=" + encodeURIComponent(lvl) : "") +
       (kw ? "&q=" + encodeURIComponent(kw) : "");
     apiFetch(url)
       .then(function (d) {
         pre.textContent = d.logs || "(no matching log lines)";
+        pre.scrollTop = pre.scrollHeight;
       })
       .catch(function (err) {
         pre.textContent = "Log fetch failed: " + err.message;
       });
+  }
+
+  function toggleLogsStream() {
+    var btn = document.getElementById("logs-stream-btn");
+    var pre = document.getElementById("logs-pre");
+    if (!logsState.service || !logsState.tag || !pre) return;
+    if (logsState.streaming) {
+      stopLogsStream();
+      return;
+    }
+    logsState.streaming = true;
+    if (btn) {
+      btn.textContent = "Stop Stream";
+      btn.className = "btn danger";
+    }
+    pre.textContent = "";
+    var streamUrl =
+      "/api/v1/logs/" +
+      encodeURIComponent(logsState.service) +
+      "/" +
+      encodeURIComponent(logsState.tag) +
+      "/stream?lines=120&max_wait=120";
+    logsState.streamCtrl = streamSse(streamUrl, {
+      onEvent: function (ev, payload) {
+        if (ev === "log" && payload && payload.line != null) {
+          pre.textContent += payload.line + "\n";
+          pre.scrollTop = pre.scrollHeight;
+        }
+      },
+      onDone: function () {
+        stopLogsStream();
+      },
+      onError: function (err) {
+        pre.textContent += "\n[stream error] " + err.message + "\n";
+        stopLogsStream();
+      }
+    });
   }
 
   function fetchDialogLogSummary() {
@@ -366,17 +645,157 @@
       });
   }
 
-  function renderXxlChips(handlers) {
+  function renderJobMeta(job) {
+    var box = document.getElementById("job-meta-box");
+    var stPill = document.getElementById("job-status-pill");
+    var retryBtn = document.getElementById("job-retry-btn");
+    var cancelBtn = document.getElementById("job-cancel-btn");
+    var st = String((job && job.status) || "-");
+    if (stPill) {
+      stPill.className = st === "succeeded" ? "badge ok" : st === "failed" || st === "cancelled" ? "badge err" : "badge warn";
+      stPill.textContent = st + (job && job.stage ? " (" + job.stage + ")" : "");
+    }
+    var active = st === "queued" || st === "running";
+    if (retryBtn) retryBtn.hidden = active || !job;
+    if (cancelBtn) cancelBtn.hidden = st !== "queued";
+    if (!box || !job) return;
+    box.textContent = "";
+    box.appendChild(
+      el("div", "", (job.kind || "-") + " · " + (job.service || "-") + " · tag=" + (job.tag || "-") + " · branch=" + (job.branch || "-"))
+    );
+    box.appendChild(
+      el("div", "lane-meta", "Operator: " + (job.operator || "-") + " · Created: " + (job.created_at || "-") + " · Updated: " + (job.updated_at || "-"))
+    );
+    if (job.failure_summary) {
+      box.appendChild(el("div", "", "Failure: " + job.failure_summary));
+    }
+  }
+
+  function openJobModal(jobId) {
+    var dlg = document.getElementById("job-dialog");
+    if (!dlg || !jobId) return;
+    stopJobStream();
+    jobState.jobId = jobId;
+    var idPill = document.getElementById("job-id-pill");
+    var pre = document.getElementById("job-log-pre");
+    if (idPill) idPill.textContent = jobId;
+    if (pre) pre.textContent = "Loading job details...";
+    dlg.showModal();
+
+    apiFetch("/api/v1/jobs/" + encodeURIComponent(jobId) + "/log?lines=400")
+      .then(function (d) {
+        var job = d.job || {};
+        renderJobMeta(job);
+        if (job.status === "queued" || job.status === "running") {
+          if (pre) pre.textContent = "";
+          jobState.streamCtrl = streamSse(
+            "/api/v1/jobs/" + encodeURIComponent(jobId) + "/stream?max_wait=180",
+            {
+              onEvent: function (ev, payload) {
+                if (!dlg.open || jobState.jobId !== jobId) return;
+                if (ev === "log" && payload && payload.line != null && pre) {
+                  pre.textContent += payload.line + "\n";
+                  pre.scrollTop = pre.scrollHeight;
+                } else if (ev === "done" && payload) {
+                  apiFetch("/api/v1/jobs/" + encodeURIComponent(jobId)).then(function (jd) {
+                    if (jd.job) renderJobMeta(jd.job);
+                    loadJobsPage();
+                  }).catch(function () {});
+                }
+              },
+              onDone: function () {
+                stopJobStream();
+              },
+              onError: function (err) {
+                if (pre) pre.textContent += "\n[stream error] " + err.message + "\n";
+                stopJobStream();
+              }
+            }
+          );
+        } else {
+          if (pre) {
+            pre.textContent = d.logs || "(no job log output recorded)";
+            pre.scrollTop = pre.scrollHeight;
+          }
+        }
+      })
+      .catch(function (err) {
+        if (pre) pre.textContent = "Failed to load job log: " + err.message;
+      });
+  }
+
+  function openMatrixModal(tag) {
+    var dlg = document.getElementById("matrix-dialog");
+    var pill = document.getElementById("matrix-tag-pill");
+    var tbody = document.getElementById("matrix-tbody");
+    if (!dlg || !tbody) return;
+    if (pill) pill.textContent = tag;
+    tbody.textContent = "";
+    var loadTr = document.createElement("tr");
+    var loadTd = el("td", "lane-meta", "Loading routing matrix...");
+    loadTd.colSpan = 4;
+    loadTr.appendChild(loadTd);
+    tbody.appendChild(loadTr);
+    dlg.showModal();
+
+    apiFetch("/api/v1/lanes?tag=" + encodeURIComponent(tag))
+      .then(function (d) {
+        tbody.textContent = "";
+        var rows = Array.isArray(d.services) ? d.services : [];
+        if (!rows.length) {
+          var emptyTr = document.createElement("tr");
+          var emptyTd = el("td", "lane-meta", "No configured backend services.");
+          emptyTd.colSpan = 4;
+          emptyTr.appendChild(emptyTd);
+          tbody.appendChild(emptyTr);
+          return;
+        }
+        rows.forEach(function (s) {
+          var tr = document.createElement("tr");
+          tr.appendChild(el("td", "", s.service || "-"));
+          var hitTd = document.createElement("td");
+          var isHit = !!(s.in_lane && !s.sleeping);
+          hitTd.appendChild(
+            el("span", isHit ? "badge ok" : "badge", isHit ? "LANE HIT (" + tag + ")" : "BASELINE FALLBACK")
+          );
+          tr.appendChild(hitTd);
+          tr.appendChild(el("td", "", (s.branch || "-") + (s.http_port ? " :" + s.http_port : "")));
+          var stTd = document.createElement("td");
+          stTd.appendChild(el("span", s.sleeping ? "badge warn" : "badge", s.sleeping ? "sleeping" : (s.container_status || "-")));
+          tr.appendChild(stTd);
+          tbody.appendChild(tr);
+        });
+      })
+      .catch(function (err) {
+        tbody.textContent = "";
+        var errTr = document.createElement("tr");
+        var errTd = el("td", "lane-meta", "Failed: " + err.message);
+        errTd.colSpan = 4;
+        errTr.appendChild(errTd);
+        tbody.appendChild(errTr);
+      });
+  }
+
+  function renderXxlChips() {
     var box = document.getElementById("xxl-handlers-list");
     var inp = document.getElementById("xxl-handler-input");
+    var q = String((document.getElementById("xxl-search-input") || {}).value || "").trim().toLowerCase();
     if (!box) return;
     box.textContent = "";
-    if (!handlers || !handlers.length) {
-      box.appendChild(el("div", "lane-meta", "No @XxlJob handlers discovered."));
+    var list = (xxlState.handlers || []).filter(function (h) {
+      if (!q) return true;
+      return (
+        String(h.handler || "").toLowerCase().indexOf(q) >= 0 ||
+        String(h.class_name || "").toLowerCase().indexOf(q) >= 0 ||
+        String(h.method || "").toLowerCase().indexOf(q) >= 0
+      );
+    });
+    if (!list.length) {
+      box.appendChild(el("div", "lane-meta", "No matching @XxlJob handlers."));
       return;
     }
     var cur = inp ? inp.value.trim() : "";
-    handlers.forEach(function (h) {
+    list.forEach(function (h) {
       var chip = el("button", "chip" + (cur === h.handler ? " active" : ""), "");
       chip.type = "button";
       chip.appendChild(el("strong", "", h.handler || ""));
@@ -400,7 +819,7 @@
       box.appendChild(el("div", "lane-meta", "No recent runs recorded."));
       return;
     }
-    runs.slice(0, 8).forEach(function (r) {
+    runs.slice(0, 10).forEach(function (r) {
       var chip = el("button", "chip" + (Number(r.run_id) === xxlState.runId ? " active" : ""), "");
       chip.type = "button";
       chip.appendChild(el("span", "", "#" + r.run_id + " · " + (r.handler || "")));
@@ -410,7 +829,9 @@
         stopXxlPoll();
         xxlState.runId = Number(r.run_id || 0);
         var inp = document.getElementById("xxl-handler-input");
+        var pInp = document.getElementById("xxl-params-input");
         if (inp && r.handler) inp.value = r.handler;
+        if (pInp && r.params != null) pInp.value = r.params;
         if (xxlState.runId > 0) pollXxlRunLog(xxlState.runId, 1, true);
       });
       box.appendChild(chip);
@@ -433,10 +854,11 @@
           execPill.className = ex.online ? "badge ok" : "badge err";
           execPill.textContent = ex.online ? "online :" + ex.port : "offline";
         }
-        if (inp && !inp.value && d.handlers && d.handlers.length) {
-          inp.value = d.handlers[0].handler || "";
+        xxlState.handlers = Array.isArray(d.handlers) ? d.handlers : [];
+        if (inp && !inp.value && xxlState.handlers.length) {
+          inp.value = xxlState.handlers[0].handler || "";
         }
-        renderXxlChips(d.handlers || []);
+        renderXxlChips();
         renderXxlRuns(d.recent_runs || []);
       })
       .catch(function (err) {
@@ -477,6 +899,7 @@
         if (pre) {
           if (reset) pre.textContent = d.log_content || "";
           else if (d.log_content) pre.textContent += (pre.textContent ? "\n" : "") + d.log_content;
+          pre.scrollTop = pre.scrollHeight;
         }
         if (!d.is_end && st === "running") {
           xxlState.pollTimer = setTimeout(function () {
@@ -502,10 +925,13 @@
     xxlState.service = service;
     xxlState.tag = tag;
     xxlState.runId = 0;
+    xxlState.handlers = [];
     var pill = document.getElementById("xxl-target-pill");
     if (pill) pill.textContent = service + " · " + tag;
     var inp = document.getElementById("xxl-handler-input");
     if (inp) inp.value = "";
+    var srch = document.getElementById("xxl-search-input");
+    if (srch) srch.value = "";
     var runPill = document.getElementById("xxl-run-pill");
     if (runPill) {
       runPill.className = "badge";
@@ -584,30 +1010,102 @@
       });
   }
 
+  function appendMeter(card, pct) {
+    var track = el("div", "meter-track");
+    var fill = el("div", meterClass(pct));
+    fill.style.width = Math.max(2, Math.min(100, Math.round(pct))) + "%";
+    track.appendChild(fill);
+    card.appendChild(track);
+  }
+
   function renderOverview(statusData) {
     var container = document.getElementById("overview-cards");
     if (!container) return;
     container.textContent = "";
     var nodes = Array.isArray(statusData.nodes) ? statusData.nodes : [];
-    var memLabel = String(statusData.min_free_mem_mb || 0) + " MB floor";
-    if (nodes.length) {
-      var freeSum = nodes.reduce(function (acc, n) {
-        return acc + (n.healthy ? Number(n.mem_available_mb || 0) : 0);
-      }, 0);
-      memLabel = String(freeSum) + " MB (" + String(nodes.length) + " node" + (nodes.length > 1 ? "s" : "") + ")";
-    }
-    var cards = [
-      { label: "Active Lanes", value: String((statusData.lanes || []).length) },
-      { label: "Backend Instances", value: String((statusData.backend || []).length) },
-      { label: "Cluster Free Mem", value: memLabel },
-      { label: "Default TTL", value: String(statusData.ttl_days || 3) + " d" }
-    ];
-    cards.forEach(function (c) {
-      var card = el("div", "stat-card");
-      card.appendChild(el("div", "stat-label", c.label));
-      card.appendChild(el("div", "stat-value", c.value));
-      container.appendChild(card);
+    var sum = statusData.overview_summary || {};
+    var lanes = Array.isArray(statusData.lanes) ? statusData.lanes : [];
+    var bes = Array.isArray(statusData.backend) ? statusData.backend : [];
+
+    var availSum = 0;
+    var totMemSum = 0;
+    var diskUsed = 0;
+    var diskTot = 0;
+    var cpuCores = 0;
+    var loadMax = 0;
+    nodes.forEach(function (n) {
+      if (!n.healthy) return;
+      availSum += Number(n.mem_available_mb || 0);
+      totMemSum += Number(n.mem_total_mb || 0);
+      diskUsed += Number(n.disk_used_gb || 0);
+      diskTot += Number(n.disk_total_gb || 0);
+      cpuCores += Number(n.cpu_cores || 0);
+      loadMax = Math.max(loadMax, Number(n.load1 || 0));
     });
+
+    // 1. Active Lanes
+    var c1 = el("div", "stat-card");
+    c1.appendChild(el("div", "stat-label", "Active Lanes"));
+    c1.appendChild(el("div", "stat-value", String(lanes.length)));
+    c1.appendChild(
+      el(
+        "div",
+        "stat-sub",
+        "Up " + (sum.running_backends != null ? sum.running_backends : bes.length) +
+          " · Sleep " + (sum.sleeping_backends || 0) +
+          (sum.abnormal_backends ? " · Err " + sum.abnormal_backends : "")
+      )
+    );
+    container.appendChild(c1);
+
+    // 2. Cluster Memory
+    var c2 = el("div", "stat-card");
+    c2.appendChild(el("div", "stat-label", "Cluster Free Memory"));
+    c2.appendChild(el("div", "stat-value", Math.round(availSum) + " MB"));
+    if (totMemSum > 0) {
+      var usedMem = Math.max(0, totMemSum - availSum);
+      var memPct = Math.round((usedMem * 100) / totMemSum);
+      appendMeter(c2, memPct);
+      c2.appendChild(el("div", "stat-sub", usedMem + " / " + totMemSum + " MB used (" + memPct + "%) · floor " + (statusData.min_free_mem_mb || 0) + " MB"));
+    } else {
+      c2.appendChild(el("div", "stat-sub", nodes.length + " node(s) · floor " + (statusData.min_free_mem_mb || 0) + " MB"));
+    }
+    container.appendChild(c2);
+
+    // 3. Disk & CPU
+    var c3 = el("div", "stat-card");
+    c3.appendChild(el("div", "stat-label", "Host Storage & CPU"));
+    if (diskTot > 0) {
+      var dPct = Math.round((diskUsed * 100) / diskTot);
+      c3.appendChild(el("div", "stat-value", diskUsed.toFixed(1) + " / " + diskTot.toFixed(0) + " GB"));
+      appendMeter(c3, dPct);
+      c3.appendChild(el("div", "stat-sub", dPct + "% used · " + cpuCores + " cores · load " + loadMax.toFixed(2)));
+    } else {
+      c3.appendChild(el("div", "stat-value", cpuCores ? cpuCores + " cores" : String(nodes.length) + " nodes"));
+      c3.appendChild(el("div", "stat-sub", "load1=" + loadMax.toFixed(2)));
+    }
+    container.appendChild(c3);
+
+    // 4. 24h Deploys
+    var d24 = sum.deploy_stats_24h || {};
+    var c4 = el("div", "stat-card");
+    c4.appendChild(el("div", "stat-label", "24h Deployments"));
+    c4.appendChild(el("div", "stat-value", String(d24.total || 0)));
+    c4.appendChild(
+      el(
+        "div",
+        "stat-sub",
+        "Success " + (d24.success_rate != null ? d24.success_rate : 100) + "% · active=" + ((sum.active_jobs || 0) + (sum.queued_jobs || 0))
+      )
+    );
+    container.appendChild(c4);
+
+    // 5. Instances & TTL
+    var c5 = el("div", "stat-card");
+    c5.appendChild(el("div", "stat-label", "Backend & Default TTL"));
+    c5.appendChild(el("div", "stat-value", bes.length + " · " + (statusData.ttl_days || 3) + "d"));
+    c5.appendChild(el("div", "stat-sub", "Frontend " + ((statusData.frontend || []).length) + " · nodes " + nodes.length));
+    container.appendChild(c5);
   }
 
   function renderLanes(lanes) {
@@ -634,11 +1132,17 @@
       card.appendChild(head);
 
       var href = laneEntryUrl(ln);
+      var urlRow = el("div", "lane-url-row");
       var urlLink = el("a", "lane-link", href);
       urlLink.href = href;
       urlLink.target = "_blank";
       urlLink.rel = "noopener";
-      card.appendChild(urlLink);
+      var cpBtn = el("button", "btn sm", "Copy");
+      cpBtn.type = "button";
+      cpBtn.addEventListener("click", function () { copyText(href, "Lane URL"); });
+      urlRow.appendChild(urlLink);
+      urlRow.appendChild(cpBtn);
+      card.appendChild(urlRow);
 
       var bList = Array.isArray(ln.backends) ? ln.backends : [];
       if (bList.length) {
@@ -653,11 +1157,14 @@
       card.appendChild(el("div", "lane-meta", "Earliest TTL: " + (ln.earliest_expires_at || "-")));
 
       var actions = el("div", "lane-actions");
+      var matrixBtn = el("button", "btn sm", "Matrix");
+      matrixBtn.type = "button";
+      matrixBtn.addEventListener("click", function () { openMatrixModal(ln.tag); });
+
       var smokeBtn = el("button", "btn sm", "Smoke");
       smokeBtn.type = "button";
-      smokeBtn.addEventListener("click", function () {
-        openSmokeModal(ln.tag);
-      });
+      smokeBtn.addEventListener("click", function () { openSmokeModal(ln.tag); });
+
       var sleepBtn = el("button", "btn sm", ln.sleeping_count > 0 && ln.running_count === 0 ? "Wake All" : "Sleep All");
       sleepBtn.type = "button";
       sleepBtn.addEventListener("click", function () {
@@ -667,11 +1174,13 @@
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({})
         })
-          .then(loadAll)
-          .catch(function (err) {
-            showBanner(act + " failed: " + err.message);
-          });
+          .then(function () {
+            showToast("Lane " + ln.tag + ": " + act + " done", "ok");
+            loadAll();
+          })
+          .catch(function (err) { showBanner(act + " failed: " + err.message); });
       });
+
       var renewBtn = el("button", "btn sm", "Renew +3d");
       renewBtn.type = "button";
       renewBtn.addEventListener("click", function () {
@@ -680,21 +1189,26 @@
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ days: 3 })
         })
-          .then(loadAll)
-          .catch(function (err) {
-            showBanner("Renew failed: " + err.message);
-          });
+          .then(function () {
+            showToast("Renewed " + ln.tag + " +3d", "ok");
+            loadAll();
+          })
+          .catch(function (err) { showBanner("Renew failed: " + err.message); });
       });
+
       var tdBtn = el("button", "btn sm danger", "Teardown");
       tdBtn.type = "button";
       tdBtn.addEventListener("click", function () {
         if (!window.confirm("Teardown all containers in lane " + ln.tag + "?")) return;
         apiFetch("/api/v1/lanes/" + encodeURIComponent(ln.tag), { method: "DELETE" })
-          .then(loadAll)
-          .catch(function (err) {
-            showBanner("Teardown failed: " + err.message);
-          });
+          .then(function () {
+            showToast("Torndown lane " + ln.tag, "ok");
+            loadAll();
+          })
+          .catch(function (err) { showBanner("Teardown failed: " + err.message); });
       });
+
+      actions.appendChild(matrixBtn);
       actions.appendChild(smokeBtn);
       actions.appendChild(sleepBtn);
       actions.appendChild(renewBtn);
@@ -704,21 +1218,36 @@
     });
   }
 
-  function renderBackends(list, xmxDefaults) {
+  function renderBackends(list, xmxDefaults, overrideCounts) {
     var tbody = document.getElementById("backend-tbody");
     var countEl = document.getElementById("backend-count");
-    if (countEl) countEl.textContent = String(list.length);
+    var q = String((document.getElementById("backend-search") || {}).value || "").trim().toLowerCase();
+    var stFilter = String((document.getElementById("backend-status-filter") || {}).value || "");
+
+    var filtered = (list || []).filter(function (b) {
+      var stLow = String(b.container_status || "").toLowerCase();
+      var state = b.sleeping ? "sleeping" : stLow.indexOf("up") === 0 ? "up" : "abnormal";
+      if (stFilter && state !== stFilter) return false;
+      if (q) {
+        var hay = (b.service + " " + b.tag + " " + b.branch + " " + (b.operator || "")).toLowerCase();
+        if (hay.indexOf(q) < 0) return false;
+      }
+      return true;
+    });
+
+    if (countEl) countEl.textContent = filtered.length === list.length ? String(list.length) : filtered.length + "/" + list.length;
     if (!tbody) return;
     tbody.textContent = "";
-    if (!list.length) {
+    if (!filtered.length) {
       var emptyTr = document.createElement("tr");
-      var emptyTd = el("td", "lane-meta", "No backend instances registered.");
+      var emptyTd = el("td", "lane-meta", "No backend instances match current filter.");
       emptyTd.colSpan = 7;
       emptyTr.appendChild(emptyTd);
       tbody.appendChild(emptyTr);
       return;
     }
-    list.forEach(function (b) {
+
+    filtered.forEach(function (b) {
       var tr = document.createElement("tr");
       tr.appendChild(el("td", "", b.service || "-"));
       var tagTd = document.createElement("td");
@@ -731,70 +1260,36 @@
 
       var xmxTd = document.createElement("td");
       xmxTd.appendChild(el("code", "", b.jvm_xmx || (xmxDefaults && xmxDefaults[b.service]) || "1024m"));
+      var ovCnt = Number((overrideCounts && overrideCounts[b.service + ":" + b.tag]) || 0);
+      if (ovCnt > 0) {
+        xmxTd.appendChild(document.createTextNode(" "));
+        xmxTd.appendChild(el("span", "badge cfg", "Cfg " + ovCnt));
+      }
       tr.appendChild(xmxTd);
 
       tr.appendChild(el("td", "", (b.branch || "-") + " (" + (b.commit || "-") + ")"));
-      tr.appendChild(el("td", "", b.expires_at || "-"));
+      tr.appendChild(el("td", "tabular", b.expires_at || "-"));
 
       var actTd = el("td", "row-actions");
       var logsBtn = el("button", "btn sm", "Logs");
       logsBtn.type = "button";
-      logsBtn.addEventListener("click", function () {
-        openLogsModal(b.service, b.tag);
-      });
-      var xxlBtn = el("button", "btn sm", "XXL-JOB");
-      xxlBtn.type = "button";
-      xxlBtn.addEventListener("click", function () {
-        openXxlModal(b.service, b.tag);
-      });
-      var cfgBtn = el("button", "btn sm", "Config");
+      logsBtn.addEventListener("click", function () { openLogsModal(b.service, b.tag); });
+
+      var cfgBtn = el("button", "btn sm", ovCnt > 0 ? "Config (" + ovCnt + ")" : "Config");
       cfgBtn.type = "button";
-      cfgBtn.addEventListener("click", function () {
-        openConfigModal(b.service, b.tag);
+      cfgBtn.addEventListener("click", function () { openConfigModal(b.service, b.tag); });
+
+      var moreBtn = el("button", "btn sm", "More");
+      moreBtn.type = "button";
+      moreBtn.setAttribute("aria-label", "More actions for " + b.service + " " + b.tag);
+      moreBtn.addEventListener("click", function (ev) {
+        ev.stopPropagation();
+        openRowActionPopover(moreBtn, b);
       });
-      var restartBtn = el("button", "btn sm", "Restart");
-      restartBtn.type = "button";
-      restartBtn.addEventListener("click", function () {
-        apiFetch("/api/v1/services/" + encodeURIComponent(b.service) + "/" + encodeURIComponent(b.tag) + "/restart", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({})
-        })
-          .then(loadAll)
-          .catch(function (err) {
-            showBanner("Restart failed: " + err.message);
-          });
-      });
-      var sleepBtn = el("button", "btn sm", b.sleeping ? "Wake" : "Sleep");
-      sleepBtn.type = "button";
-      sleepBtn.addEventListener("click", function () {
-        var act = b.sleeping ? "wake" : "sleep";
-        apiFetch("/api/v1/services/" + encodeURIComponent(b.service) + "/" + encodeURIComponent(b.tag) + "/" + act, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({})
-        })
-          .then(loadAll)
-          .catch(function (err) {
-            showBanner(act + " failed: " + err.message);
-          });
-      });
-      var tdBtn = el("button", "btn sm danger", "Teardown");
-      tdBtn.type = "button";
-      tdBtn.addEventListener("click", function () {
-        if (!window.confirm("Teardown " + b.service + " (" + b.tag + ")?")) return;
-        apiFetch("/api/v1/services/" + encodeURIComponent(b.service) + "/" + encodeURIComponent(b.tag), { method: "DELETE" })
-          .then(loadAll)
-          .catch(function (err) {
-            showBanner("Teardown failed: " + err.message);
-          });
-      });
+
       actTd.appendChild(logsBtn);
-      actTd.appendChild(xxlBtn);
       actTd.appendChild(cfgBtn);
-      actTd.appendChild(restartBtn);
-      actTd.appendChild(sleepBtn);
-      actTd.appendChild(tdBtn);
+      actTd.appendChild(moreBtn);
       tr.appendChild(actTd);
 
       tbody.appendChild(tr);
@@ -822,7 +1317,7 @@
       tagTd.appendChild(el("code", "", f.tag || "-"));
       tr.appendChild(tagTd);
       tr.appendChild(el("td", "", (f.branch || "-") + (f.commit ? " (" + f.commit + ")" : "")));
-      tr.appendChild(el("td", "", f.expires_at || "-"));
+      tr.appendChild(el("td", "tabular", f.expires_at || "-"));
       var pathTd = document.createElement("td");
       pathTd.appendChild(el("code", "", f.entry_path || f.dist_path || "-"));
       tr.appendChild(pathTd);
@@ -839,6 +1334,8 @@
     if (pill) pill.textContent = service + " · " + tag;
     var metaBox = document.getElementById("config-meta");
     if (metaBox) metaBox.hidden = true;
+    var baseWrap = document.getElementById("config-baseline-wrap");
+    if (baseWrap) baseWrap.hidden = true;
     var pre = document.getElementById("config-preview-pre");
     if (pre) pre.textContent = "Loading overrides...";
     dlg.showModal();
@@ -857,7 +1354,24 @@
       });
   }
 
-  function saveConfigOverrides() {
+  function loadConfigBaseline() {
+    if (!configState.service || !configState.tag) return;
+    var baseWrap = document.getElementById("config-baseline-wrap");
+    var basePre = document.getElementById("config-baseline-pre");
+    if (baseWrap) baseWrap.hidden = false;
+    if (basePre) basePre.textContent = "Fetching upstream baseline...";
+    apiFetch("/api/v1/config/" + encodeURIComponent(configState.service) + "/" + encodeURIComponent(configState.tag) + "?include_baseline=1")
+      .then(function (d) {
+        if (!basePre) return;
+        if (d.baseline_yaml) basePre.textContent = d.baseline_yaml;
+        else basePre.textContent = d.baseline_error || "(empty upstream config)";
+      })
+      .catch(function (err) {
+        if (basePre) basePre.textContent = "Failed: " + err.message;
+      });
+  }
+
+  function saveConfigOverrides(triggerRefresh) {
     if (!configState.service || !configState.tag) return;
     var yamlText = String((document.getElementById("config-yaml-input") || {}).value || "");
     var metaBox = document.getElementById("config-meta");
@@ -868,12 +1382,29 @@
       body: JSON.stringify({ yaml: yamlText })
     })
       .then(function (d) {
-        if (metaBox) {
-          metaBox.hidden = false;
-          metaBox.textContent = "Saved overrides (" + Object.keys(d.overrides || {}).length + " key(s)). Restart container to apply.";
-        }
         if (pre) pre.textContent = JSON.stringify(d.overrides || {}, null, 2);
-        loadAll();
+        var msg = "Saved overrides (" + Object.keys(d.overrides || {}).length + " key(s)).";
+        if (!triggerRefresh) {
+          if (metaBox) {
+            metaBox.hidden = false;
+            metaBox.textContent = msg + " Restart or refresh actuator to apply.";
+          }
+          showToast(msg, "ok");
+          loadAll();
+          return;
+        }
+        return apiFetch(
+          "/api/v1/config/" + encodeURIComponent(configState.service) + "/" + encodeURIComponent(configState.tag) + "/refresh",
+          { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({}) }
+        ).then(function (rr) {
+          var suffix = rr.refreshed ? " Actuator refreshed (HTTP " + (rr.http_status || 200) + ")." : " Refresh skipped: " + (rr.detail || "-");
+          if (metaBox) {
+            metaBox.hidden = false;
+            metaBox.textContent = msg + suffix;
+          }
+          showToast(msg + suffix, rr.refreshed ? "ok" : "warn");
+          loadAll();
+        });
       })
       .catch(function (err) {
         if (metaBox) {
@@ -898,6 +1429,7 @@
           metaBox.textContent = "Cleared all overrides for " + configState.service + " [" + configState.tag + "].";
         }
         if (pre) pre.textContent = "{}";
+        showToast("Cleared overrides", "ok");
         loadAll();
       })
       .catch(function (err) {
@@ -950,7 +1482,7 @@
         if (list) {
           list.textContent = "";
           msgs.forEach(function (m, idx) {
-            var chip = el("button", "chip", (m.msg_id || "#" + (idx + 1)));
+            var chip = el("button", "chip", m.msg_id || "#" + (idx + 1));
             chip.type = "button";
             chip.addEventListener("click", function () {
               var bodyEl = document.getElementById("mq-msg-body");
@@ -983,21 +1515,67 @@
     })
       .then(function (d) {
         if (pre) pre.textContent = JSON.stringify(d, null, 2);
+        showToast("Replayed MQ message to " + tag, "ok");
       })
       .catch(function (err) {
         if (pre) pre.textContent = "Replay failed: " + err.message;
       });
   }
 
-  function renderJobs(jobs) {
+  function populateSelectOptions(selectEl, values, placeholder) {
+    if (!selectEl) return;
+    var cur = selectEl.value;
+    selectEl.textContent = "";
+    var first = document.createElement("option");
+    first.value = "";
+    first.textContent = placeholder;
+    selectEl.appendChild(first);
+    (values || []).forEach(function (v) {
+      var o = document.createElement("option");
+      o.value = v;
+      o.textContent = v;
+      selectEl.appendChild(o);
+    });
+    if (cur && (values || []).indexOf(cur) >= 0) selectEl.value = cur;
+  }
+
+  function renderPaginationBar(containerId, meta, onPageChange) {
+    var box = document.getElementById(containerId);
+    if (!box) return;
+    box.textContent = "";
+    if (!meta) return;
+    var summary = "Page " + meta.page + " / " + meta.total_pages + " · showing " + meta.filtered_total + " (total " + meta.total + ")";
+    box.appendChild(el("span", "tabular", summary));
+    var btns = el("div", "row-actions");
+    var prevBtn = el("button", "btn sm", "Prev");
+    prevBtn.type = "button";
+    prevBtn.disabled = meta.page <= 1;
+    prevBtn.addEventListener("click", function () { onPageChange(meta.page - 1); });
+    var nextBtn = el("button", "btn sm", "Next");
+    nextBtn.type = "button";
+    nextBtn.disabled = meta.page >= meta.total_pages;
+    nextBtn.addEventListener("click", function () { onPageChange(meta.page + 1); });
+    btns.appendChild(prevBtn);
+    btns.appendChild(nextBtn);
+    box.appendChild(btns);
+  }
+
+  function renderJobs(jobs, pgMeta) {
     var tbody = document.getElementById("jobs-tbody");
     var countEl = document.getElementById("jobs-count");
-    if (countEl) countEl.textContent = String(jobs.length);
+    if (countEl) countEl.textContent = pgMeta ? String(pgMeta.total || jobs.length) : String(jobs.length);
+    if (pgMeta && Array.isArray(pgMeta.operators)) {
+      populateSelectOptions(document.getElementById("jobs-operator-filter"), pgMeta.operators, "All Operators");
+    }
+    renderPaginationBar("jobs-pagination", pgMeta, function (p) {
+      jobsPager.page = p;
+      loadJobsPage();
+    });
     if (!tbody) return;
     tbody.textContent = "";
     if (!jobs.length) {
       var emptyTr = document.createElement("tr");
-      var emptyTd = el("td", "lane-meta", "No deployment jobs yet.");
+      var emptyTd = el("td", "lane-meta", "No matching deployment jobs.");
       emptyTd.colSpan = 7;
       emptyTr.appendChild(emptyTd);
       tbody.appendChild(emptyTr);
@@ -1006,18 +1584,27 @@
     jobs.forEach(function (j) {
       var tr = document.createElement("tr");
       var idTd = document.createElement("td");
-      idTd.appendChild(el("code", "", j.job_id || "-"));
+      var logLinkBtn = el("button", "btn sm", j.job_id || "-");
+      logLinkBtn.type = "button";
+      logLinkBtn.title = "View live/stored build log";
+      logLinkBtn.addEventListener("click", function () { openJobModal(j.job_id); });
+      idTd.appendChild(logLinkBtn);
       tr.appendChild(idTd);
       tr.appendChild(el("td", "", (j.kind || "-") + " " + (j.service || "-")));
       tr.appendChild(el("td", "", (j.tag || "-") + " / " + (j.branch || "-")));
       var stTd = document.createElement("td");
-      var stCls = j.status === "succeeded" ? "badge ok" : j.status === "failed" ? "badge err" : "badge warn";
+      var stCls = j.status === "succeeded" ? "badge ok" : j.status === "failed" || j.status === "cancelled" ? "badge err" : "badge warn";
       stTd.appendChild(el("span", stCls, (j.status || "-") + (j.stage ? " (" + j.stage + ")" : "")));
       tr.appendChild(stTd);
       tr.appendChild(el("td", "", j.operator || "-"));
-      tr.appendChild(el("td", "", j.updated_at || "-"));
+      tr.appendChild(el("td", "tabular", j.updated_at || "-"));
 
-      var actTd = document.createElement("td");
+      var actTd = el("td", "row-actions");
+      var logBtn = el("button", "btn sm", "Log");
+      logBtn.type = "button";
+      logBtn.addEventListener("click", function () { openJobModal(j.job_id); });
+      actTd.appendChild(logBtn);
+
       if (j.status === "queued") {
         var cancelBtn = el("button", "btn sm danger", "Cancel");
         cancelBtn.type = "button";
@@ -1027,14 +1614,30 @@
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({})
           })
-            .then(loadAll)
-            .catch(function (err) {
-              showBanner("Cancel failed: " + err.message);
-            });
+            .then(function () {
+              showToast("Cancelled " + j.job_id, "ok");
+              loadAll();
+            })
+            .catch(function (err) { showBanner("Cancel failed: " + err.message); });
         });
         actTd.appendChild(cancelBtn);
-      } else {
-        actTd.appendChild(el("span", "lane-meta", j.failure_summary ? j.failure_summary.slice(0, 60) : "-"));
+      } else if (j.status !== "running") {
+        var retryBtn = el("button", "btn sm", "Retry");
+        retryBtn.type = "button";
+        retryBtn.addEventListener("click", function () {
+          apiFetch("/api/v1/jobs/" + encodeURIComponent(j.job_id) + "/retry", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({})
+          })
+            .then(function (res) {
+              var nj = (res && res.job) || {};
+              showToast("Retried as " + (nj.job_id || "new job"), "ok");
+              loadAll();
+            })
+            .catch(function (err) { showBanner("Retry failed: " + err.message); });
+        });
+        actTd.appendChild(retryBtn);
       }
       tr.appendChild(actTd);
 
@@ -1042,13 +1645,31 @@
     });
   }
 
-  function renderAudit(items) {
+  function renderAudit(items, pgMeta) {
     var tbody = document.getElementById("audit-tbody");
+    var countEl = document.getElementById("audit-count");
+    if (countEl) countEl.textContent = pgMeta ? String(pgMeta.total || items.length) : String(items.length);
+    if (pgMeta) {
+      if (Array.isArray(pgMeta.actions)) populateSelectOptions(document.getElementById("audit-action-filter"), pgMeta.actions, "All Actions");
+      if (Array.isArray(pgMeta.operators)) populateSelectOptions(document.getElementById("audit-operator-filter"), pgMeta.operators, "All Operators");
+    }
+    renderPaginationBar("audit-pagination", pgMeta, function (p) {
+      auditPager.page = p;
+      loadAuditPage();
+    });
     if (!tbody) return;
     tbody.textContent = "";
+    if (!items.length) {
+      var emptyTr = document.createElement("tr");
+      var emptyTd = el("td", "lane-meta", "No matching audit records.");
+      emptyTd.colSpan = 6;
+      emptyTr.appendChild(emptyTd);
+      tbody.appendChild(emptyTr);
+      return;
+    }
     items.forEach(function (a) {
       var tr = document.createElement("tr");
-      tr.appendChild(el("td", "", a.ts || "-"));
+      tr.appendChild(el("td", "tabular", a.ts || "-"));
       tr.appendChild(el("td", "", a.operator || "-"));
       var actTd = document.createElement("td");
       actTd.appendChild(el("code", "", a.action || "-"));
@@ -1057,6 +1678,34 @@
       tr.appendChild(el("td", "", a.tag || "-"));
       tr.appendChild(el("td", "", a.detail || "-"));
       tbody.appendChild(tr);
+    });
+  }
+
+  function loadJobsPage() {
+    var qUrl =
+      "/api/v1/jobs?page=" +
+      jobsPager.page +
+      "&page_size=" +
+      jobsPager.pageSize +
+      (jobsPager.q ? "&q=" + encodeURIComponent(jobsPager.q) : "") +
+      (jobsPager.status ? "&status=" + encodeURIComponent(jobsPager.status) : "") +
+      (jobsPager.operator ? "&operator=" + encodeURIComponent(jobsPager.operator) : "");
+    return apiFetch(qUrl).then(function (jres) {
+      renderJobs((jres && jres.jobs) || [], (jres && jres.pagination) || null);
+    });
+  }
+
+  function loadAuditPage() {
+    var aUrl =
+      "/api/v1/audit?page=" +
+      auditPager.page +
+      "&page_size=" +
+      auditPager.pageSize +
+      (auditPager.q ? "&q=" + encodeURIComponent(auditPager.q) : "") +
+      (auditPager.action ? "&action=" + encodeURIComponent(auditPager.action) : "") +
+      (auditPager.operator ? "&operator=" + encodeURIComponent(auditPager.operator) : "");
+    return apiFetch(aUrl).then(function (aud) {
+      renderAudit((aud && aud.items) || [], (aud && aud.pagination) || null);
     });
   }
 
@@ -1076,30 +1725,27 @@
 
     Promise.all([
       apiFetch("/api/v1/status"),
-      apiFetch("/api/v1/jobs"),
-      apiFetch("/api/v1/audit?limit=25"),
+      loadJobsPage(),
+      loadAuditPage(),
       apiFetch("/api/v1/plugins").catch(function () { return null; })
     ])
       .then(function (res) {
         var st = res[0];
-        var jres = res[1];
-        var aud = res[2];
         var plugs = res[3];
+        lastStatusData = st;
         configuredServices.backend = Array.isArray(st.configured_backend_services) ? st.configured_backend_services : [];
         configuredServices.frontend = Array.isArray(st.configured_frontend_services) ? st.configured_frontend_services : [];
         var opPill = document.getElementById("operator-pill");
         if (opPill) opPill.textContent = st.operator || "authenticated";
         var mqBtn = document.getElementById("open-mq-btn");
         if (mqBtn && plugs && Array.isArray(plugs.plugins)) {
-          var hasMq = plugs.plugins.some(function (p) { return p.plugin_id === "rocketmq" && p.enabled === "true"; });
+          var hasMq = plugs.plugins.some(function (p) { return p.plugin_id === "rocketmq" && (p.enabled === true || p.enabled === "true"); });
           mqBtn.hidden = !hasMq;
         }
         renderOverview(st);
         renderLanes(st.lanes || []);
-        renderBackends(st.backend || [], st.service_default_xmx || {});
+        renderBackends(st.backend || [], st.service_default_xmx || {}, st.override_counts || {});
         renderFrontends(st.frontend || []);
-        renderJobs((jres && jres.jobs) || []);
-        renderAudit((aud && aud.items) || []);
       })
       .catch(function (err) {
         if (!getToken() && String(err.message || "").indexOf("401") >= 0) {
@@ -1110,8 +1756,29 @@
       });
   }
 
+  function debounce(fn, delayMs) {
+    var timer = null;
+    return function () {
+      var args = arguments;
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(function () {
+        timer = null;
+        fn.apply(null, args);
+      }, delayMs);
+    };
+  }
+
   document.addEventListener("DOMContentLoaded", function () {
     absorbQueryToken();
+    setupDialogLightDismissPolyfill();
+
+    document.addEventListener("click", function (ev) {
+      var pop = document.getElementById("row-action-popover");
+      if (pop && pop.getAttribute("data-open") === "true" && !pop.contains(ev.target)) {
+        closeRowPopover();
+      }
+    });
+
     var tokenInput = document.getElementById("token-input");
     if (tokenInput) tokenInput.value = getToken();
     document.getElementById("save-token-btn")?.addEventListener("click", function () {
@@ -1120,9 +1787,57 @@
     });
     document.getElementById("refresh-btn")?.addEventListener("click", loadAll);
 
-    document.getElementById("open-deploy-btn")?.addEventListener("click", openDeployModal);
+    var rerenderBe = function () {
+      if (lastStatusData) renderBackends(lastStatusData.backend || [], lastStatusData.service_default_xmx || {}, lastStatusData.override_counts || {});
+    };
+    document.getElementById("backend-search")?.addEventListener("input", rerenderBe);
+    document.getElementById("backend-status-filter")?.addEventListener("change", rerenderBe);
+
+    document.getElementById("jobs-search")?.addEventListener("input", debounce(function (ev) {
+      jobsPager.q = String(ev.target.value || "").trim();
+      jobsPager.page = 1;
+      loadJobsPage().catch(function () {});
+    }, 220));
+    document.getElementById("jobs-status-filter")?.addEventListener("change", function (ev) {
+      jobsPager.status = String(ev.target.value || "");
+      jobsPager.page = 1;
+      loadJobsPage().catch(function () {});
+    });
+    document.getElementById("jobs-operator-filter")?.addEventListener("change", function (ev) {
+      jobsPager.operator = String(ev.target.value || "");
+      jobsPager.page = 1;
+      loadJobsPage().catch(function () {});
+    });
+    document.getElementById("jobs-page-size")?.addEventListener("change", function (ev) {
+      jobsPager.pageSize = Number(ev.target.value || 10);
+      jobsPager.page = 1;
+      loadJobsPage().catch(function () {});
+    });
+
+    document.getElementById("audit-search")?.addEventListener("input", debounce(function (ev) {
+      auditPager.q = String(ev.target.value || "").trim();
+      auditPager.page = 1;
+      loadAuditPage().catch(function () {});
+    }, 220));
+    document.getElementById("audit-action-filter")?.addEventListener("change", function (ev) {
+      auditPager.action = String(ev.target.value || "");
+      auditPager.page = 1;
+      loadAuditPage().catch(function () {});
+    });
+    document.getElementById("audit-operator-filter")?.addEventListener("change", function (ev) {
+      auditPager.operator = String(ev.target.value || "");
+      auditPager.page = 1;
+      loadAuditPage().catch(function () {});
+    });
+    document.getElementById("audit-page-size")?.addEventListener("change", function (ev) {
+      auditPager.pageSize = Number(ev.target.value || 10);
+      auditPager.page = 1;
+      loadAuditPage().catch(function () {});
+    });
+
+    document.getElementById("open-deploy-btn")?.addEventListener("click", function () { openDeployModal(null); });
     document.getElementById("deploy-close-btn")?.addEventListener("click", function () { document.getElementById("deploy-dialog")?.close(); });
-    document.getElementById("deploy-kind")?.addEventListener("change", populateDeployServices);
+    document.getElementById("deploy-kind")?.addEventListener("change", function () { populateDeployServices(""); });
     document.getElementById("deploy-submit-btn")?.addEventListener("click", submitDeployModal);
 
     document.getElementById("open-tokens-btn")?.addEventListener("click", openTokensModal);
@@ -1130,19 +1845,72 @@
     document.getElementById("tok-issue-btn")?.addEventListener("click", issuePersonalToken);
 
     var logsDlg = document.getElementById("logs-dialog");
+    logsDlg?.addEventListener("close", stopLogsStream);
     document.getElementById("logs-close-btn")?.addEventListener("click", function () { logsDlg?.close(); });
     document.getElementById("logs-fetch-btn")?.addEventListener("click", fetchDialogLogs);
     document.getElementById("logs-level")?.addEventListener("change", fetchDialogLogs);
+    document.getElementById("logs-stream-btn")?.addEventListener("click", toggleLogsStream);
     document.getElementById("logs-summary-btn")?.addEventListener("click", fetchDialogLogSummary);
+    document.getElementById("logs-copy-btn")?.addEventListener("click", function () {
+      copyText((document.getElementById("logs-pre") || {}).textContent || "", "Service log");
+    });
+
+    var jobDlg = document.getElementById("job-dialog");
+    jobDlg?.addEventListener("close", stopJobStream);
+    document.getElementById("job-close-btn")?.addEventListener("click", function () { jobDlg?.close(); });
+    document.getElementById("job-copy-btn")?.addEventListener("click", function () {
+      copyText((document.getElementById("job-log-pre") || {}).textContent || "", "Build log");
+    });
+    document.getElementById("job-retry-btn")?.addEventListener("click", function () {
+      if (!jobState.jobId) return;
+      apiFetch("/api/v1/jobs/" + encodeURIComponent(jobState.jobId) + "/retry", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({})
+      })
+        .then(function (res) {
+          var nj = (res && res.job) || {};
+          showToast("Retried as " + (nj.job_id || "new job"), "ok");
+          loadAll();
+          if (nj.job_id) openJobModal(nj.job_id);
+        })
+        .catch(function (err) { showBanner("Retry failed: " + err.message); });
+    });
+    document.getElementById("job-cancel-btn")?.addEventListener("click", function () {
+      if (!jobState.jobId) return;
+      apiFetch("/api/v1/jobs/" + encodeURIComponent(jobState.jobId) + "/cancel", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({})
+      })
+        .then(function () {
+          showToast("Cancelled " + jobState.jobId, "ok");
+          loadAll();
+          openJobModal(jobState.jobId);
+        })
+        .catch(function (err) { showBanner("Cancel failed: " + err.message); });
+    });
+
+    document.getElementById("matrix-close-btn")?.addEventListener("click", function () {
+      document.getElementById("matrix-dialog")?.close();
+    });
 
     var xxlDlg = document.getElementById("xxl-dialog");
     xxlDlg?.addEventListener("close", stopXxlPoll);
     document.getElementById("xxl-close-btn")?.addEventListener("click", function () { xxlDlg?.close(); });
     document.getElementById("xxl-refresh-btn")?.addEventListener("click", loadXxlHandlers);
+    document.getElementById("xxl-search-input")?.addEventListener("input", renderXxlChips);
+    document.getElementById("xxl-copy-btn")?.addEventListener("click", function () {
+      copyText((document.getElementById("xxl-log-pre") || {}).textContent || "", "XXL-JOB log");
+    });
     document.getElementById("xxl-trigger-btn")?.addEventListener("click", function () {
       stopXxlPoll();
       var handlerVal = String((document.getElementById("xxl-handler-input") || {}).value || "").trim();
       var paramsVal = String((document.getElementById("xxl-params-input") || {}).value || "");
+      var blockStrategy = String((document.getElementById("xxl-block-strategy") || {}).value || "SERIAL_EXECUTION");
+      var timeoutSec = Number((document.getElementById("xxl-timeout-input") || {}).value || 0);
+      var shardIdx = Number((document.getElementById("xxl-shard-index") || {}).value || 0);
+      var shardTot = Number((document.getElementById("xxl-shard-total") || {}).value || 1);
       var pre = document.getElementById("xxl-log-pre");
       var pill = document.getElementById("xxl-run-pill");
       if (pill) {
@@ -1152,7 +1920,14 @@
       apiFetch("/api/v1/xxl/" + encodeURIComponent(xxlState.service) + "/" + encodeURIComponent(xxlState.tag) + "/trigger", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ handler: handlerVal, params: paramsVal })
+        body: JSON.stringify({
+          handler: handlerVal,
+          params: paramsVal,
+          block_strategy: blockStrategy,
+          timeout: timeoutSec,
+          broadcast_index: shardIdx,
+          broadcast_total: shardTot
+        })
       })
         .then(function (d) {
           var run = d.run || {};
@@ -1197,7 +1972,9 @@
     });
 
     document.getElementById("config-close-btn")?.addEventListener("click", function () { document.getElementById("config-dialog")?.close(); });
-    document.getElementById("config-save-btn")?.addEventListener("click", saveConfigOverrides);
+    document.getElementById("config-load-baseline-btn")?.addEventListener("click", loadConfigBaseline);
+    document.getElementById("config-save-btn")?.addEventListener("click", function () { saveConfigOverrides(false); });
+    document.getElementById("config-save-refresh-btn")?.addEventListener("click", function () { saveConfigOverrides(true); });
     document.getElementById("config-clear-btn")?.addEventListener("click", clearConfigOverrides);
 
     document.getElementById("open-mq-btn")?.addEventListener("click", openMqModal);

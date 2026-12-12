@@ -72,13 +72,13 @@ docker compose up --build -d
 
 ```bash
 docker build -t lanebox:local .
-# Or pull published release image: docker pull ghcr.io/royalxc/lanebox:v0.5.0
+# Or pull published release image: docker pull ghcr.io/royalxc/lanebox:v0.6.0
 
 docker run -d --name lanebox-control \
   -p 18099:18099 \
   -e LANEBOX_ADMIN_TOKEN="dev-admin-token" \
   -v lanebox-data:/var/lib/lanebox \
-  ghcr.io/royalxc/lanebox:v0.5.0
+  ghcr.io/royalxc/lanebox:v0.6.0
 ```
 
 ### Option C: Zero-Dependency Local Python & `lanectl` CLI
@@ -146,7 +146,8 @@ Configure your coding agent directly with Python stdlib (`mcp/server.py`, **18 t
 - **M6 (`v0.3.0` Done)**: Multi-node SSH `scp` artifact sync, `network_mode: bridge|host`, `builder: custom_shell`, `lanebox init`, `auto_teardown_merged`, trace-correlated `smoke --verify-service`, zero-Nacos dynamic Spring routing (`LaneServiceRouter` + JUnit 5 tests), Edge Nginx `--frontends-root`, systemd unit, and production guide.
 - **M7 (`v0.4.0` Done)**: Enterprise Pluggable Architecture (`PluginRegistry` + `plugins.modules` + `/api/v1/ext/<plugin>/*`), `ForwardAuthProvider`, ABI-guarded Java `maven_fast_patch`, persistent job logs + SSE streams, disk quota `artifact_gc`, `GitLabMergeDetector` / `GitHubMergeDetector` + `merged_grace_minutes`, `--dns`/`--add-host`/volume & `ContainerHook`, Nacos soak checks, RocketMQ bridge, Nginx extension injection, **18 MCP tools**, and [`docs/PLUGINS.md`](./docs/PLUGINS.md).
 - **`v0.4.1` (Done)**: Strangler-Fig enterprise migration hooks (`http_overrides`, `http_fallbacks`, `startup_hooks`, `deploy_executor` on `PluginRegistry`), configurable `cluster.container_prefix` matching existing platform containers, and dedicated `/lanebox` UI co-existence route.
-- **`v0.5.0` (Done)**: Generic per-`(service, tag)` Spring Cloud Config overrides (`GET/POST/DELETE /api/v1/config/*`, `lanectl config`, **20 MCP tools** including `lane_config_get`/`lane_config_set`), `/internal/config-proxy-svc/` support, multi-module unpacked `BOOT-INF/lib/*.jar` `@XxlJob` scanner + cold-start config-center token lookup, `POST /api/v1/services/<svc>/<tag>/restart`, Dashboard Config/Restart/MQ Replay/Frontend panels, and `plugins.extra_dashboard_scripts`. See [`CHANGELOG.md`](./CHANGELOG.md).
+- **`v0.5.0` (Done)**: Generic per-`(service, tag)` Spring Cloud Config overrides (`GET/POST/DELETE /api/v1/config/*`, `lanectl config`, **20 MCP tools** including `lane_config_get`/`lane_config_set`), `/internal/config-proxy-svc/` support, multi-module unpacked `BOOT-INF/lib/*.jar` `@XxlJob` scanner + cold-start config-center token lookup, `POST /api/v1/services/<svc>/<tag>/restart`, Dashboard Config/Restart/MQ Replay/Frontend panels, and `plugins.extra_dashboard_scripts`.
+- **`v0.6.0` (Done)**: Raycast pure-black/light Dashboard UI overhaul (sticky translucent header, overview telemetry cards with meters, live SSE container & build log viewers, job retry, server-side paginated Jobs/Audit tables, Routing Matrix inspector, viewport-aware row action popovers, non-blocking toasts, `/favicon.svg`, Spring Config upstream baseline inspection with secret masking, and one-click `/actuator/refresh`), enriched local & SSH node host telemetry, and lifted jobs/audit query caps. See [`CHANGELOG.md`](./CHANGELOG.md).
 - **Future**: Native Go / Python / Node.js framework adapters, Kafka message bridge, and Kubernetes Deployment runtime driver.
 
 ## Contributing

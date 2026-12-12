@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 import html
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -10,6 +11,7 @@ import ipaddress
 import json
 import mimetypes
 from pathlib import Path
+import re
 import time
 from typing import Any
 import urllib.error
@@ -27,7 +29,7 @@ from ..core.smoke_probe import TAG_SAFE_RE, run_smoke_probe
 from ..core.xxl_coordinator import XxlJobCoordinator
 from ..plugins.base import AuthProvider, Identity
 from ..plugins.mq.rocketmq import RocketMqWorkbenchPlugin
-from ..plugins.registries.config_proxy import SpringConfigProxyAdapter, flatten_config_dict
+from ..plugins.registries.config_proxy import SpringConfigProxyAdapter, flat_dict_to_yaml, flatten_config_dict
 from ..plugins.registries.nacos import NacosRegistryAdapter
 from ..plugins.registry import PluginRegistry
 from ..store.instances_repo import InstancesRepo
@@ -118,6 +120,84 @@ def build_routes_snapshot(ctx: LaneBoxContext) -> dict[str, Any]:
     }
 
 
+_SENSITIVE_KEY_RE = re.compile(
+    r"(password|passwd|secret|token|private[_-]?key|access[_-]?key|api[_-]?key)",
+    re.I,
+)
+
+
+def _fetch_upstream_baseline_yaml(ctx: LaneBoxContext, service: str) -> tuple[str, str]:
+    """Fetch upstream Spring Cloud Config properties, mask secrets, and render sorted YAML."""
+    cp_cfg = ctx.cfg.adapters.get("config_proxy") or {}
+    upstream = str(cp_cfg.get("upstream_url") or "").strip().rstrip("/")
+    if not upstream:
+        return "", "config_proxy.upstream_url not configured"
+    profile = str(cp_cfg.get("default_profile") or "default").strip() or "default"
+    target_url = f"{upstream}/{urllib.parse.quote(service, safe='')}/{urllib.parse.quote(profile, safe='')}"
+    try:
+        with urllib.request.urlopen(urllib.request.Request(target_url, method="GET"), timeout=5.0) as resp:
+            payload = json.loads(resp.read(1048576).decode("utf-8", errors="replace"))
+    except Exception as exc:
+        return "", f"upstream baseline fetch failed: {str(exc)[:180]}"
+    if not isinstance(payload, dict):
+        return "", "upstream config response must be a JSON object"
+
+    sources = payload.get("propertySources")
+    if not isinstance(sources, list):
+        return "", ""
+    merged: dict[str, str] = {}
+    for src in reversed(sources):
+        if not isinstance(src, dict):
+            continue
+        kv = src.get("source")
+        if not isinstance(kv, dict):
+            continue
+        for raw_k, raw_v in kv.items():
+            k = str(raw_k).strip()
+            if not k or raw_v is None:
+                continue
+            val = "******" if _SENSITIVE_KEY_RE.search(k) else str(raw_v)
+            merged[k] = val
+    return flat_dict_to_yaml(merged), ""
+
+
+def _resolve_backend_http_target(ctx: LaneBoxContext, service: str, tag: str) -> tuple[str, int, str]:
+    inst = ctx.instances.read()
+    meta = (inst.get("backend") or {}).get(f"{service}:{tag}")
+    if not isinstance(meta, dict) or meta.get("sleeping"):
+        return "", 0, "service not running"
+    port = int(meta.get("http_port") or 0)
+    if port <= 0:
+        return "", 0, "service http_port unavailable"
+    node_id = str(meta.get("node_id") or meta.get("node") or "")
+    nodes_by_id = {n.id: n for n in ctx.cfg.cluster.nodes}
+    node = nodes_by_id.get(node_id)
+    host = node.ip if (node is not None and node.mode == "ssh" and node.ip not in ("", "127.0.0.1", "localhost")) else "127.0.0.1"
+    return host, port, ""
+
+
+def _trigger_actuator_refresh(ctx: LaneBoxContext, service: str, tag: str) -> dict[str, Any]:
+    host, port, err = _resolve_backend_http_target(ctx, service, tag)
+    if err:
+        return {"ok": True, "refreshed": False, "detail": err}
+    url = f"http://{host}:{port}/actuator/refresh"
+    req = urllib.request.Request(
+        url,
+        data=b"{}",
+        headers={"Accept": "application/json", "Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=5.0) as resp:
+            raw = resp.read(8192).decode("utf-8", errors="replace").strip()
+            return {"ok": True, "refreshed": 200 <= resp.status < 300, "http_status": int(resp.status), "detail": raw[:300]}
+    except urllib.error.HTTPError as exc:
+        raw = exc.read(4096).decode("utf-8", errors="replace").strip()
+        return {"ok": True, "refreshed": False, "http_status": int(exc.code), "detail": raw[:300] or f"HTTP {exc.code}"}
+    except Exception as exc:
+        return {"ok": True, "refreshed": False, "detail": str(exc)[:200]}
+
+
 def create_http_server(ctx: LaneBoxContext, host: str = "127.0.0.1", port: int = 18099) -> ThreadingHTTPServer:
     """Create a configured `ThreadingHTTPServer` bound to `(host, port)`."""
     resolved_web = ctx.web_dir.resolve()
@@ -155,7 +235,9 @@ def create_http_server(ctx: LaneBoxContext, host: str = "127.0.0.1", port: int =
                 self._send_json(int(HTTPStatus.NOT_FOUND), {"error": "asset not found"})
                 return
             ctype, _ = mimetypes.guess_type(str(resolved))
-            if not ctype:
+            if resolved.suffix.lower() == ".svg":
+                ctype = "image/svg+xml"
+            elif not ctype:
                 ctype = "application/octet-stream"
             if ctype.startswith("text/") or "javascript" in ctype:
                 ctype = f"{ctype}; charset=utf-8"
@@ -420,6 +502,10 @@ def create_http_server(ctx: LaneBoxContext, host: str = "127.0.0.1", port: int =
                 self._send_dashboard_html()
                 return
 
+            if path in ("/favicon.svg", "/favicon.ico"):
+                self._send_file(ctx.web_dir / "favicon.svg")
+                return
+
             if path.startswith("/assets/"):
                 rel = urllib.parse.unquote(path.removeprefix("/assets/")).lstrip("/")
                 self._send_file(ctx.web_dir / rel)
@@ -475,6 +561,18 @@ def create_http_server(ctx: LaneBoxContext, host: str = "127.0.0.1", port: int =
                     backend_items = [b for b in backend_items if isinstance(b, dict) and b.get("tag") == tag_filter]
                     frontend_items = [f for f in frontend_items if isinstance(f, dict) and f.get("tag") == tag_filter]
                 node_snaps = list(ctx.scheduler.probe_all_nodes(ctx.runtime).values())
+                override_counts = {
+                    f"{rec['service']}:{rec['tag']}": len(rec.get("overrides") or {})
+                    for rec in ctx.store.list_config_overrides()
+                    if rec.get("overrides")
+                }
+                all_backends = [b for b in (inst.get("backend") or {}).values() if isinstance(b, dict)]
+                run_cnt = sum(1 for b in all_backends if str(b.get("container_status") or "").lower().startswith("up"))
+                slp_cnt = sum(1 for b in all_backends if bool(b.get("sleeping")) and not str(b.get("container_status") or "").lower().startswith("up"))
+                abn_cnt = len(all_backends) - run_cnt - slp_cnt
+                active_jobs = len(ctx.store.list_jobs(status="running", limit=100))
+                queued_jobs = len(ctx.store.list_jobs(status="queued", limit=100))
+                cutoff_24h = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat(timespec="seconds")
                 self._send_json(
                     int(HTTPStatus.OK),
                     {
@@ -492,6 +590,15 @@ def create_http_server(ctx: LaneBoxContext, host: str = "127.0.0.1", port: int =
                         "lanes": lanes,
                         "backend": backend_items,
                         "frontend": frontend_items,
+                        "override_counts": override_counts,
+                        "overview_summary": {
+                            "running_backends": run_cnt,
+                            "sleeping_backends": slp_cnt,
+                            "abnormal_backends": abn_cnt,
+                            "active_jobs": active_jobs,
+                            "queued_jobs": queued_jobs,
+                            "deploy_stats_24h": ctx.store.count_jobs_since(cutoff_24h),
+                        },
                     },
                 )
                 return
@@ -565,9 +672,37 @@ def create_http_server(ctx: LaneBoxContext, host: str = "127.0.0.1", port: int =
                 st_f = (qs.get("status") or [""])[0].strip()
                 svc_f = (qs.get("service") or [""])[0].strip()
                 tag_f = (qs.get("tag") or [""])[0].strip()
+                kind_f = (qs.get("kind") or [""])[0].strip()
+                op_f = (qs.get("operator") or [""])[0].strip()
+                q_f = (qs.get("q") or [""])[0].strip()
+                if any(k in qs for k in ("page", "page_size", "q", "kind", "operator")):
+                    try:
+                        pg = max(1, int((qs.get("page") or ["1"])[0]))
+                    except ValueError:
+                        pg = 1
+                    try:
+                        ps = max(1, min(100, int((qs.get("page_size") or ["10"])[0])))
+                    except ValueError:
+                        ps = 10
+                    rows, pg_meta = ctx.store.query_jobs_paginated(
+                        page=pg,
+                        page_size=ps,
+                        q=q_f,
+                        kind=kind_f,
+                        status=st_f,
+                        service=svc_f,
+                        tag=tag_f,
+                        operator=op_f,
+                    )
+                    self._send_json(int(HTTPStatus.OK), {"ok": True, "jobs": rows, "pagination": pg_meta})
+                    return
+                try:
+                    lim = max(1, min(2000, int((qs.get("limit") or ["200"])[0])))
+                except ValueError:
+                    lim = 200
                 self._send_json(
                     int(HTTPStatus.OK),
-                    {"ok": True, "jobs": ctx.store.list_jobs(status=st_f, service=svc_f, tag=tag_f)},
+                    {"ok": True, "jobs": ctx.store.list_jobs(status=st_f, service=svc_f, tag=tag_f, limit=lim)},
                 )
                 return
 
@@ -723,15 +858,37 @@ def create_http_server(ctx: LaneBoxContext, host: str = "127.0.0.1", port: int =
 
             if path.startswith("/api/v1/config/"):
                 parts = [urllib.parse.unquote(seg).strip() for seg in path.removeprefix("/api/v1/config/").split("/")]
+                if len(parts) == 3 and parts[2] == "refresh":
+                    svc, clean_tag = parts[0], parts[1]
+                    if not SERVICE_NAME_RE.fullmatch(svc) or not TAG_SAFE_RE.fullmatch(clean_tag) or clean_tag == "baseline":
+                        self._send_json(int(HTTPStatus.BAD_REQUEST), {"error": "invalid service or tag"})
+                        return
+                    res = _trigger_actuator_refresh(ctx, svc, clean_tag)
+                    ctx.store.record_audit(
+                        ident.operator,
+                        "config_actuator_refresh",
+                        target=svc,
+                        tag=clean_tag,
+                        result="succeeded" if res.get("refreshed") else "skipped",
+                        detail=str(res.get("detail") or "")[:200],
+                        auth_source=ident.auth_source,
+                    )
+                    self._send_json(int(HTTPStatus.OK), res)
+                    return
                 if len(parts) != 2 or not parts[0] or not parts[1]:
-                    self._send_json(int(HTTPStatus.BAD_REQUEST), {"error": "expected /api/v1/config/<service>/<tag>"})
+                    self._send_json(int(HTTPStatus.BAD_REQUEST), {"error": "expected /api/v1/config/<service>/<tag>[/refresh]"})
                     return
                 svc, clean_tag = parts
                 if not SERVICE_NAME_RE.fullmatch(svc) or not TAG_SAFE_RE.fullmatch(clean_tag) or clean_tag == "baseline":
                     self._send_json(int(HTTPStatus.BAD_REQUEST), {"error": "invalid service or tag"})
                     return
                 rec = ctx.store.get_config_override(svc, clean_tag)
-                self._send_json(int(HTTPStatus.OK), {"ok": True, **rec})
+                out_cfg: dict[str, Any] = {"ok": True, **rec}
+                if qs.get("include_baseline") == ["1"]:
+                    b_yaml, b_err = _fetch_upstream_baseline_yaml(ctx, svc)
+                    out_cfg["baseline_yaml"] = b_yaml
+                    out_cfg["baseline_error"] = b_err
+                self._send_json(int(HTTPStatus.OK), out_cfg)
                 return
 
             if path == "/api/v1/tokens":
@@ -740,9 +897,28 @@ def create_http_server(ctx: LaneBoxContext, host: str = "127.0.0.1", port: int =
                 return
 
             if path == "/api/v1/audit":
+                if any(k in qs for k in ("page", "page_size", "q", "operator", "action", "result")):
+                    try:
+                        pg = max(1, int((qs.get("page") or ["1"])[0]))
+                    except ValueError:
+                        pg = 1
+                    try:
+                        ps = max(1, min(100, int((qs.get("page_size") or ["10"])[0])))
+                    except ValueError:
+                        ps = 10
+                    rows, pg_meta = ctx.store.query_audit_paginated(
+                        page=pg,
+                        page_size=ps,
+                        q=(qs.get("q") or [""])[0].strip(),
+                        operator=(qs.get("operator") or [""])[0].strip(),
+                        action=(qs.get("action") or [""])[0].strip(),
+                        result=(qs.get("result") or [""])[0].strip(),
+                    )
+                    self._send_json(int(HTTPStatus.OK), {"ok": True, "items": rows, "pagination": pg_meta})
+                    return
                 lim_raw = (qs.get("limit") or ["50"])[0]
                 try:
-                    limit = max(1, min(200, int(lim_raw)))
+                    limit = max(1, min(1000, int(lim_raw)))
                 except ValueError:
                     limit = 50
                 self._send_json(int(HTTPStatus.OK), {"ok": True, "items": ctx.store.list_audit(limit=limit)})
@@ -882,6 +1058,38 @@ def create_http_server(ctx: LaneBoxContext, host: str = "127.0.0.1", port: int =
                 self._send_json(code, payload)
                 return
 
+            if path.startswith("/api/v1/jobs/") and path.endswith("/retry"):
+                assert ctx.pipeline is not None
+                jid = urllib.parse.unquote(path.removeprefix("/api/v1/jobs/").removesuffix("/retry")).strip("/")
+                job = ctx.store.get_job(jid)
+                if job is None:
+                    self._send_json(int(HTTPStatus.NOT_FOUND), {"error": f"job not found: {jid}"})
+                    return
+                if str(job.get("status") or "") in {"queued", "running", "cancelling"}:
+                    self._send_json(int(HTTPStatus.CONFLICT), {"error": f"job {jid} is already active"})
+                    return
+                code, payload = ctx.pipeline.submit(
+                    kind=str(job.get("kind") or "backend"),
+                    service=str(job.get("service") or ""),
+                    branch=str(job.get("branch") or ""),
+                    tag=str(job.get("tag") or ""),
+                    operator=ident.operator,
+                    node_id=str(job.get("node_id") or ""),
+                    if_running="queue",
+                )
+                if code < 400:
+                    new_job = payload.get("job") if isinstance(payload, dict) else {}
+                    ctx.store.record_audit(
+                        ident.operator,
+                        "job_retry",
+                        target=str(job.get("service") or ""),
+                        tag=str(job.get("tag") or ""),
+                        detail=f"from={jid} new_job_id={(new_job or {}).get('job_id', '')}",
+                        auth_source=ident.auth_source,
+                    )
+                self._send_json(code, payload)
+                return
+
             if path.startswith("/api/v1/services/"):
                 assert ctx.runtime is not None and ctx.scheduler is not None
                 parts = [urllib.parse.unquote(seg).strip() for seg in path.removeprefix("/api/v1/services/").split("/")]
@@ -1015,8 +1223,25 @@ def create_http_server(ctx: LaneBoxContext, host: str = "127.0.0.1", port: int =
 
             if path.startswith("/api/v1/config/"):
                 parts = [urllib.parse.unquote(seg).strip() for seg in path.removeprefix("/api/v1/config/").split("/")]
+                if len(parts) == 3 and parts[2] == "refresh":
+                    svc, clean_tag = parts[0], parts[1]
+                    if not SERVICE_NAME_RE.fullmatch(svc) or not TAG_SAFE_RE.fullmatch(clean_tag) or clean_tag == "baseline":
+                        self._send_json(int(HTTPStatus.BAD_REQUEST), {"error": "invalid service or tag"})
+                        return
+                    res = _trigger_actuator_refresh(ctx, svc, clean_tag)
+                    ctx.store.record_audit(
+                        ident.operator,
+                        "config_actuator_refresh",
+                        target=svc,
+                        tag=clean_tag,
+                        result="succeeded" if res.get("refreshed") else "skipped",
+                        detail=str(res.get("detail") or "")[:200],
+                        auth_source=ident.auth_source,
+                    )
+                    self._send_json(int(HTTPStatus.OK), res)
+                    return
                 if len(parts) != 2 or not parts[0] or not parts[1]:
-                    self._send_json(int(HTTPStatus.BAD_REQUEST), {"error": "expected /api/v1/config/<service>/<tag>"})
+                    self._send_json(int(HTTPStatus.BAD_REQUEST), {"error": "expected /api/v1/config/<service>/<tag>[/refresh]"})
                     return
                 svc, clean_tag = parts
                 if not SERVICE_NAME_RE.fullmatch(svc) or not TAG_SAFE_RE.fullmatch(clean_tag) or clean_tag == "baseline":

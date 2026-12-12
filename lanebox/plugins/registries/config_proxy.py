@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 import re
 from typing import Any, Iterable
 
@@ -134,3 +135,25 @@ class SpringConfigProxyAdapter:
         )
         cloned["propertySources"] = sources
         return cloned
+
+
+def flat_dict_to_yaml(flat: dict[str, str]) -> str:
+    """Serialize a flattened `{key: value}` config dictionary into clean YAML lines."""
+    if not flat:
+        return ""
+    lines: list[str] = []
+    for raw_k in sorted(flat):
+        k = str(raw_k).strip()
+        if not k:
+            continue
+        v = "" if flat[raw_k] is None else str(flat[raw_k])
+        needs_quote = (
+            v == ""
+            or v[0].isspace()
+            or v[-1].isspace()
+            or any(ch in v for ch in (":", "#", "\n", "\r", "\"", "'", "{", "}", "[", "]"))
+            or v.lower() in {"true", "false", "null", "~", "yes", "no", "on", "off"}
+        )
+        formatted_v = json.dumps(v, ensure_ascii=False) if needs_quote else v
+        lines.append(f"{k}: {formatted_v}")
+    return "\n".join(lines) + ("\n" if lines else "")

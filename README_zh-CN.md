@@ -79,13 +79,13 @@ docker compose up --build -d
 
 ```bash
 docker build -t lanebox:local .
-# 或直接拉取发布镜像：docker pull ghcr.io/royalxc/lanebox:v0.5.0
+# 或直接拉取发布镜像：docker pull ghcr.io/royalxc/lanebox:v0.6.0
 
 docker run -d --name lanebox-control \
   -p 18099:18099 \
   -e LANEBOX_ADMIN_TOKEN="dev-admin-token" \
   -v lanebox-data:/var/lib/lanebox \
-  ghcr.io/royalxc/lanebox:v0.5.0
+  ghcr.io/royalxc/lanebox:v0.6.0
 ```
 
 ### 方式三：零依赖本地 Python 启动 & `lanectl` CLI
@@ -151,7 +151,8 @@ python3 cli/lanectl.py teardown --tag feat-order-discount
 - **M6（`v0.3.0` 已完成）**：多节点 SSH `scp` 产物分发与清理、`network_mode: bridge|host`、`custom_shell` 构建器、`lanebox init` 脚手架、`auto_teardown_merged`、Trace 关联拨测（`smoke --verify-service`）、零 Nacos 动态路由（`LaneServiceRouter` + JUnit 5 测试）、前端静态兜底渲染、systemd 单元与生产部署文档。
 - **M7（`v0.4.0` 已完成）**：企业可插拔扩展体系（`PluginRegistry` + `plugins.modules` + `/api/v1/ext/<plugin>/*`）、`ForwardAuthProvider`、Java ABI 守卫 `maven_fast_patch`、持久化构建日志与 SSE 实时流、产物配额 `artifact_gc`、GitLab/GitHub MR/PR 合并检测与宽限期、`--dns`/`--add-host`/卷挂载与 `ContainerHook`、Nacos soak 校验、RocketMQ 桥接、Nginx 扩展脚本注入、**18 工具 MCP** 与 [`docs/PLUGINS.md`](./docs/PLUGINS.md)。
 - **`v0.4.1`（已完成）**：Strangler-Fig 企业渐进式兼容扩展钩子（`http_overrides`、`http_fallbacks`、`startup_hooks`、`deploy_executor`）、支持配置自定义容器前缀（`cluster.container_prefix`）以直接兼容既有平台运行中容器，并新增 `/lanebox` 专属控制台共存路由。
-- **`v0.5.0`（已完成）**：通用按服务+泳道 Spring Config 配置覆写（`GET/POST/DELETE /api/v1/config/*`、`lanectl config`、**20 工具 MCP** 新增 `lane_config_get`/`lane_config_set`）、`/internal/config-proxy-svc/` 兼容路径、多模块解包 `BOOT-INF/lib/*.jar` `@XxlJob` 字节码扫描与冷启动配置中心 `accessToken` 拉取、容器重启接口、控制台 Config/Restart/MQ/前端实例面板，以及 `plugins.extra_dashboard_scripts`。详见 [`CHANGELOG.md`](./CHANGELOG.md)。
+- **`v0.5.0`（已完成）**：通用按服务+泳道 Spring Config 配置覆写（`GET/POST/DELETE /api/v1/config/*`、`lanectl config`、**20 工具 MCP** 新增 `lane_config_get`/`lane_config_set`）、`/internal/config-proxy-svc/` 兼容路径、多模块解包 `BOOT-INF/lib/*.jar` `@XxlJob` 字节码扫描与冷启动配置中心 `accessToken` 拉取、容器重启接口、控制台 Config/Restart/MQ/前端实例面板，以及 `plugins.extra_dashboard_scripts`。
+- **`v0.6.0`（已完成）**：控制台全面升级为 Raycast 纯黑/浅色视觉体系（吸顶半透明顶栏、带水位条的宿主机与 24h 发布概览、SSE 容器日志流与构建日志实时弹窗、任务失败一键重试、任务/审计后端分页与搜索过滤、泳道路由矩阵弹窗、行操作防裁剪 Popover 与 Toast 提示、Spring Config 基线脱敏查看与 `/actuator/refresh` 热刷新），增强节点遥测并放开任务/审计列表查询上限。详见 [`CHANGELOG.md`](./CHANGELOG.md)。
 - **未来规划**：Go / Python / Node.js 原生框架适配器、Kafka 消息桥接与 Kubernetes Deployment 运行时驱动。
 
 ## 参与贡献

@@ -4,28 +4,37 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <title>LaneBox Control Plane</title>
   <script>
-    (function () {
-      try {
-        var saved = localStorage.getItem("lanebox_color_scheme_v1");
-        if (saved === "dark" || saved === "light") {
-          var meta = document.querySelector('meta[name="color-scheme"]');
-          if (meta) meta.setAttribute("content", saved);
-        }
-      } catch (e) {}
-    })();
+    try {
+      var savedScheme = localStorage.getItem("lanebox_color_scheme_v1");
+      if (savedScheme === "dark" || savedScheme === "light") {
+        document.querySelector('meta[name="color-scheme"]').content = savedScheme;
+      }
+    } catch (e) {}
   </script>
+  <title>LaneBox Control Plane</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <link rel="stylesheet" href="/assets/styles/tokens.css">
   <link rel="stylesheet" href="/assets/styles/app.css">
 </head>
 <body>
   <div class="container">
     <header class="topbar">
-      <div class="brand">
-        <h1>LaneBox</h1>
-        <span id="project-pill" class="meta-pill">loading...</span>
-        <span id="header-pill" class="meta-pill">X-Lane-Tag</span>
+      <div class="brand-row">
+        <div class="brand">
+          <img class="brand-logo" src="/favicon.svg" alt="" width="24" height="24">
+          <h1>LaneBox</h1>
+          <span id="project-pill" class="meta-pill">loading...</span>
+          <span id="header-pill" class="meta-pill">X-Lane-Tag</span>
+        </div>
+        <nav class="nav-pills" aria-label="Dashboard sections">
+          <a class="nav-pill" href="#overview-sec">Overview</a>
+          <a class="nav-pill" href="#lanes-sec">Lanes</a>
+          <a class="nav-pill" href="#backend-sec">Backend</a>
+          <a class="nav-pill" href="#frontend-sec">Frontend</a>
+          <a class="nav-pill" href="#jobs-sec">Jobs</a>
+          <a class="nav-pill" href="#audit-sec">Audit</a>
+        </nav>
       </div>
       <div class="controls">
         <input id="token-input" class="input" type="password" placeholder="API Token (Bearer / lbt_...)" aria-label="API Token">
@@ -34,41 +43,64 @@
         <button id="open-mq-btn" class="btn" type="button" hidden>MQ Replay</button>
         <button id="open-tokens-btn" class="btn" type="button">Tokens</button>
         <button id="refresh-btn" class="btn" type="button">Refresh</button>
-        <button id="theme-toggle-btn" class="btn" type="button" title="Toggle Dark / Light theme">Theme</button>
+        <button id="theme-toggle-btn" class="btn icon-btn" type="button" aria-label="Switch color theme" title="Switch color theme">
+          <span class="theme-icon-sun" aria-hidden="true">
+            <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41"/></svg>
+          </span>
+          <span class="theme-icon-moon" aria-hidden="true">
+            <svg viewBox="0 0 24 24"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+          </span>
+          <span id="theme-toggle-label" class="visually-hidden">Switch color theme</span>
+        </button>
       </div>
     </header>
 
     <div id="status-banner" class="alert" hidden></div>
 
-    <section class="panel" aria-labelledby="overview-title">
+    <section id="overview-sec" class="panel" aria-labelledby="overview-title">
       <div class="panel-head">
-        <h2 id="overview-title">Environment Overview</h2>
+        <div class="panel-head-left">
+          <h2 id="overview-title">Environment Overview</h2>
+        </div>
         <span id="operator-pill" class="badge">anonymous</span>
       </div>
       <div id="overview-cards" class="stat-grid"></div>
     </section>
 
-    <section class="panel" aria-labelledby="lanes-title">
+    <section id="lanes-sec" class="panel" aria-labelledby="lanes-title">
       <div class="panel-head">
-        <h2 id="lanes-title">Swimlanes (by Tag)</h2>
-        <span id="lanes-count" class="badge">0</span>
+        <div class="panel-head-left">
+          <h2 id="lanes-title">Swimlanes (by Tag)</h2>
+          <span id="lanes-count" class="badge">0</span>
+        </div>
       </div>
       <div id="lanes-grid" class="lanes-grid"></div>
     </section>
 
-    <section class="panel" aria-labelledby="backend-title">
+    <section id="backend-sec" class="panel" aria-labelledby="backend-title">
       <div class="panel-head">
-        <h2 id="backend-title">Backend Instances & Default JVM Xmx</h2>
-        <span id="backend-count" class="badge">0</span>
+        <div class="panel-head-left">
+          <h2 id="backend-title">Backend Instances &amp; Resource Allocation</h2>
+          <span id="backend-count" class="badge">0</span>
+        </div>
+        <div class="panel-toolbar">
+          <input id="backend-search" class="input sm" type="search" placeholder="Filter service, tag, branch..." aria-label="Filter backend instances">
+          <select id="backend-status-filter" class="input sm" aria-label="Filter backend status">
+            <option value="">All States</option>
+            <option value="up">Running</option>
+            <option value="sleeping">Sleeping</option>
+            <option value="abnormal">Abnormal</option>
+          </select>
+        </div>
       </div>
-      <div class="table-wrap">
+      <div tabindex="0" role="region" aria-labelledby="backend-title" class="table-wrap">
         <table>
           <thead>
             <tr>
               <th>Service</th>
               <th>Lane Tag</th>
               <th>Status</th>
-              <th>Xmx</th>
+              <th>Xmx / Config</th>
               <th>Branch / Commit</th>
               <th>Expires</th>
               <th>Actions</th>
@@ -79,12 +111,14 @@
       </div>
     </section>
 
-    <section class="panel" aria-labelledby="frontend-title">
+    <section id="frontend-sec" class="panel" aria-labelledby="frontend-title">
       <div class="panel-head">
-        <h2 id="frontend-title">Frontend Lanes &amp; Static Assets</h2>
-        <span id="frontend-count" class="badge">0</span>
+        <div class="panel-head-left">
+          <h2 id="frontend-title">Frontend Lanes &amp; Static Assets</h2>
+          <span id="frontend-count" class="badge">0</span>
+        </div>
       </div>
-      <div class="table-wrap">
+      <div tabindex="0" role="region" aria-labelledby="frontend-title" class="table-wrap">
         <table>
           <thead>
             <tr>
@@ -100,12 +134,33 @@
       </div>
     </section>
 
-    <section class="panel" aria-labelledby="jobs-title">
+    <section id="jobs-sec" class="panel" aria-labelledby="jobs-title">
       <div class="panel-head">
-        <h2 id="jobs-title">Deployment Jobs</h2>
-        <span id="jobs-count" class="badge">0</span>
+        <div class="panel-head-left">
+          <h2 id="jobs-title">Deployment Jobs</h2>
+          <span id="jobs-count" class="badge">0</span>
+        </div>
+        <div class="panel-toolbar">
+          <input id="jobs-search" class="input sm" type="search" placeholder="Search job, service, branch..." aria-label="Search deployment jobs">
+          <select id="jobs-status-filter" class="input sm" aria-label="Filter job status">
+            <option value="">All Status</option>
+            <option value="queued">queued</option>
+            <option value="running">running</option>
+            <option value="succeeded">succeeded</option>
+            <option value="failed">failed</option>
+            <option value="cancelled">cancelled</option>
+          </select>
+          <select id="jobs-operator-filter" class="input sm" aria-label="Filter job operator">
+            <option value="">All Operators</option>
+          </select>
+          <select id="jobs-page-size" class="input sm" aria-label="Jobs per page">
+            <option value="10" selected>10 / page</option>
+            <option value="20">20 / page</option>
+            <option value="50">50 / page</option>
+          </select>
+        </div>
       </div>
-      <div class="table-wrap">
+      <div tabindex="0" role="region" aria-labelledby="jobs-title" class="table-wrap">
         <table>
           <thead>
             <tr>
@@ -121,13 +176,31 @@
           <tbody id="jobs-tbody"></tbody>
         </table>
       </div>
+      <div id="jobs-pagination" class="pagination-bar"></div>
     </section>
 
-    <section class="panel" aria-labelledby="audit-title">
+    <section id="audit-sec" class="panel" aria-labelledby="audit-title">
       <div class="panel-head">
-        <h2 id="audit-title">Recent Audit Logs</h2>
+        <div class="panel-head-left">
+          <h2 id="audit-title">Audit Trail</h2>
+          <span id="audit-count" class="badge">0</span>
+        </div>
+        <div class="panel-toolbar">
+          <input id="audit-search" class="input sm" type="search" placeholder="Search target, tag, detail..." aria-label="Search audit logs">
+          <select id="audit-action-filter" class="input sm" aria-label="Filter audit action">
+            <option value="">All Actions</option>
+          </select>
+          <select id="audit-operator-filter" class="input sm" aria-label="Filter audit operator">
+            <option value="">All Operators</option>
+          </select>
+          <select id="audit-page-size" class="input sm" aria-label="Audit rows per page">
+            <option value="10" selected>10 / page</option>
+            <option value="20">20 / page</option>
+            <option value="50">50 / page</option>
+          </select>
+        </div>
       </div>
-      <div class="table-wrap">
+      <div tabindex="0" role="region" aria-labelledby="audit-title" class="table-wrap">
         <table>
           <thead>
             <tr>
@@ -142,9 +215,12 @@
           <tbody id="audit-tbody"></tbody>
         </table>
       </div>
+      <div id="audit-pagination" class="pagination-bar"></div>
     </section>
 
-    <dialog id="logs-dialog" class="modal-dialog" aria-labelledby="logs-dialog-title">
+    <div id="row-action-popover" popover="auto" class="action-popover"></div>
+
+    <dialog id="logs-dialog" class="modal-dialog" closedby="any" aria-labelledby="logs-dialog-title">
       <div class="dialog-head">
         <div class="dialog-head-left">
           <h3 id="logs-dialog-title">Service Logs</h3>
@@ -161,14 +237,61 @@
           </select>
           <input id="logs-query" class="input" type="text" placeholder="Filter keyword...">
           <button id="logs-fetch-btn" class="btn primary" type="button">Fetch</button>
+          <button id="logs-stream-btn" class="btn" type="button">Live Stream</button>
           <button id="logs-summary-btn" class="btn" type="button">Summary</button>
+          <button id="logs-copy-btn" class="btn" type="button">Copy</button>
         </div>
         <div id="logs-summary-box" class="summary-box" hidden></div>
         <pre id="logs-pre" class="log-pre">Loading logs...</pre>
       </div>
     </dialog>
 
-    <dialog id="xxl-dialog" class="modal-dialog" aria-labelledby="xxl-dialog-title">
+    <dialog id="job-dialog" class="modal-dialog" closedby="any" aria-labelledby="job-dialog-title">
+      <div class="dialog-head">
+        <div class="dialog-head-left">
+          <h3 id="job-dialog-title">Build &amp; Deployment Log</h3>
+          <span id="job-id-pill" class="meta-pill">-</span>
+          <span id="job-status-pill" class="badge">-</span>
+        </div>
+        <div class="dialog-toolbar">
+          <button id="job-retry-btn" class="btn sm" type="button" hidden>Retry</button>
+          <button id="job-cancel-btn" class="btn sm danger" type="button" hidden>Cancel</button>
+          <button id="job-copy-btn" class="btn sm" type="button">Copy</button>
+          <button id="job-close-btn" class="btn sm" type="button">Close</button>
+        </div>
+      </div>
+      <div class="dialog-body">
+        <div id="job-meta-box" class="summary-box"></div>
+        <pre id="job-log-pre" class="log-pre">Loading job log...</pre>
+      </div>
+    </dialog>
+
+    <dialog id="matrix-dialog" class="modal-dialog" closedby="any" aria-labelledby="matrix-dialog-title">
+      <div class="dialog-head">
+        <div class="dialog-head-left">
+          <h3 id="matrix-dialog-title">Lane Routing Matrix</h3>
+          <span id="matrix-tag-pill" class="meta-pill">-</span>
+        </div>
+        <button id="matrix-close-btn" class="btn sm" type="button">Close</button>
+      </div>
+      <div class="dialog-body">
+        <div tabindex="0" role="region" aria-labelledby="matrix-dialog-title" class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Service</th>
+                <th>Resolution</th>
+                <th>Target Branch / Port</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody id="matrix-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </dialog>
+
+    <dialog id="xxl-dialog" class="modal-dialog" closedby="any" aria-labelledby="xxl-dialog-title">
       <div class="dialog-head">
         <div class="dialog-head-left">
           <h3 id="xxl-dialog-title">XXL-JOB Direct Trigger</h3>
@@ -184,9 +307,35 @@
         <div class="dialog-split">
           <div class="dialog-col">
             <div class="section-lbl">Discovered @XxlJob Handlers</div>
+            <input id="xxl-search-input" class="input sm" type="search" placeholder="Search handler, class, method..." aria-label="Search @XxlJob handlers">
             <div id="xxl-handlers-list" class="chip-list"></div>
             <input id="xxl-handler-input" class="input" type="text" placeholder="@XxlJob handler name">
-            <textarea id="xxl-params-input" class="input" rows="3" placeholder="executorParams (optional JSON or text)"></textarea>
+            <textarea id="xxl-params-input" class="input" rows="2" placeholder="executorParams (optional JSON or text)"></textarea>
+            <details class="adv-box">
+              <summary>Advanced Scheduling Parameters</summary>
+              <div class="form-grid">
+                <div class="field">
+                  <label for="xxl-block-strategy">Block Strategy</label>
+                  <select id="xxl-block-strategy" class="input sm">
+                    <option value="SERIAL_EXECUTION">SERIAL_EXECUTION</option>
+                    <option value="DISCARD_LATER">DISCARD_LATER</option>
+                    <option value="COVER_EARLY">COVER_EARLY</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="xxl-timeout-input">Timeout (sec, 0=unlimited)</label>
+                  <input id="xxl-timeout-input" class="input sm" type="number" min="0" value="0">
+                </div>
+                <div class="field">
+                  <label for="xxl-shard-index">Broadcast Index</label>
+                  <input id="xxl-shard-index" class="input sm" type="number" min="0" value="0">
+                </div>
+                <div class="field">
+                  <label for="xxl-shard-total">Broadcast Total</label>
+                  <input id="xxl-shard-total" class="input sm" type="number" min="1" value="1">
+                </div>
+              </div>
+            </details>
             <div class="dialog-toolbar">
               <button id="xxl-trigger-btn" class="btn primary" type="button">Trigger</button>
               <button id="xxl-kill-btn" class="btn danger" type="button">Kill</button>
@@ -195,9 +344,12 @@
             <div id="xxl-runs-list" class="chip-list"></div>
           </div>
           <div class="dialog-col">
-            <div class="dialog-toolbar">
-              <span id="xxl-run-pill" class="badge">idle</span>
-              <span id="xxl-run-title" class="lane-meta">Select or trigger a handler</span>
+            <div class="dialog-toolbar" style="justify-content: space-between;">
+              <div class="dialog-toolbar">
+                <span id="xxl-run-pill" class="badge">idle</span>
+                <span id="xxl-run-title" class="lane-meta">Select or trigger a handler</span>
+              </div>
+              <button id="xxl-copy-btn" class="btn sm" type="button">Copy</button>
             </div>
             <pre id="xxl-log-pre" class="log-pre">Waiting for trigger...</pre>
           </div>
@@ -205,7 +357,7 @@
       </div>
     </dialog>
 
-    <dialog id="smoke-dialog" class="modal-dialog" aria-labelledby="smoke-dialog-title">
+    <dialog id="smoke-dialog" class="modal-dialog" closedby="any" aria-labelledby="smoke-dialog-title">
       <div class="dialog-head">
         <div class="dialog-head-left">
           <h3 id="smoke-dialog-title">Ingress Smoke Probe</h3>
@@ -233,7 +385,7 @@
       </div>
     </dialog>
 
-    <dialog id="deploy-dialog" class="modal-dialog" aria-labelledby="deploy-dialog-title">
+    <dialog id="deploy-dialog" class="modal-dialog" closedby="any" aria-labelledby="deploy-dialog-title">
       <div class="dialog-head">
         <div class="dialog-head-left">
           <h3 id="deploy-dialog-title">Deploy Service to Swimlane</h3>
@@ -255,7 +407,7 @@
           </div>
           <div class="field">
             <label for="deploy-branch">Git Branch</label>
-            <input id="deploy-branch" class="input" type="text" placeholder="feat/order-discount">
+            <input id="deploy-branch" class="input" type="text" placeholder="feat/order-discount" autofocus>
           </div>
           <div class="field">
             <label for="deploy-tag">Lane Tag (optional)</label>
@@ -287,7 +439,7 @@
       </div>
     </dialog>
 
-    <dialog id="tokens-dialog" class="modal-dialog" aria-labelledby="tokens-dialog-title">
+    <dialog id="tokens-dialog" class="modal-dialog" closedby="any" aria-labelledby="tokens-dialog-title">
       <div class="dialog-head">
         <div class="dialog-head-left">
           <h3 id="tokens-dialog-title">Personal API Tokens</h3>
@@ -301,7 +453,7 @@
           <button id="tok-issue-btn" class="btn primary" type="button">Issue Token</button>
         </div>
         <div id="tok-issued-box" class="summary-box" hidden></div>
-        <div class="table-wrap">
+        <div tabindex="0" role="region" aria-labelledby="tokens-dialog-title" class="table-wrap">
           <table>
             <thead>
               <tr>
@@ -319,29 +471,37 @@
       </div>
     </dialog>
 
-    <dialog id="config-dialog" class="modal-dialog" aria-labelledby="config-dialog-title">
+    <dialog id="config-dialog" class="modal-dialog" closedby="any" aria-labelledby="config-dialog-title">
       <div class="dialog-head">
         <div class="dialog-head-left">
           <h3 id="config-dialog-title">Spring Config Overrides</h3>
           <span id="config-target-pill" class="meta-pill">-</span>
         </div>
-        <button id="config-close-btn" class="btn sm" type="button">Close</button>
+        <div class="dialog-toolbar">
+          <button id="config-load-baseline-btn" class="btn sm" type="button">Load Upstream Baseline</button>
+          <button id="config-close-btn" class="btn sm" type="button">Close</button>
+        </div>
       </div>
       <div class="dialog-body">
+        <div id="config-baseline-wrap" class="field field-full" hidden>
+          <label for="config-baseline-pre">Upstream Baseline Properties (secrets masked)</label>
+          <pre id="config-baseline-pre" class="log-pre" style="min-height: 120px; max-height: 180px;"></pre>
+        </div>
         <div class="field field-full">
           <label for="config-yaml-input">YAML Overrides (applied ahead of upstream Config Server)</label>
-          <textarea id="config-yaml-input" class="input" rows="8" placeholder="feature:&#10;  flag: true"></textarea>
+          <textarea id="config-yaml-input" class="input" rows="7" placeholder="feature:&#10;  flag: true"></textarea>
         </div>
         <div class="dialog-toolbar" style="justify-content: flex-end;">
           <button id="config-clear-btn" class="btn danger" type="button">Clear Overrides</button>
-          <button id="config-save-btn" class="btn primary" type="button">Save Overrides</button>
+          <button id="config-save-btn" class="btn" type="button">Save Overrides</button>
+          <button id="config-save-refresh-btn" class="btn primary" type="button">Save &amp; Refresh Actuator</button>
         </div>
         <div id="config-meta" class="summary-box" hidden></div>
-        <pre id="config-preview-pre" class="log-pre">Loading overrides...</pre>
+        <pre id="config-preview-pre" class="log-pre" style="min-height: 120px; max-height: 220px;">Loading overrides...</pre>
       </div>
     </dialog>
 
-    <dialog id="mq-dialog" class="modal-dialog" aria-labelledby="mq-dialog-title">
+    <dialog id="mq-dialog" class="modal-dialog" closedby="any" aria-labelledby="mq-dialog-title">
       <div class="dialog-head">
         <div class="dialog-head-left">
           <h3 id="mq-dialog-title">MQ Workbench &amp; Lane Replay</h3>
@@ -366,6 +526,8 @@
       </div>
     </dialog>
   </div>
+
+  <div id="toast-region" class="toast-region" aria-live="polite"></div>
 
   <script src="/assets/js/theme.js"></script>
   <script src="/assets/js/app.js"></script>

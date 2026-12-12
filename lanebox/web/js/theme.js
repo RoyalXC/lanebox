@@ -13,20 +13,30 @@
     }
   }
 
-  function effectiveScheme(stored) {
-    if (stored === "dark" || stored === "light") return stored;
+  function systemScheme() {
     return mql && mql.matches ? "dark" : "light";
   }
 
-  function applyColorScheme(scheme) {
+  function effectiveScheme(stored) {
+    if (stored === "dark" || stored === "light") return stored;
+    return systemScheme();
+  }
+
+  function applyColorScheme(stored) {
     var meta = document.querySelector('meta[name="color-scheme"]');
     if (meta) {
-      meta.setAttribute("content", scheme === "dark" || scheme === "light" ? scheme : "light dark");
+      meta.setAttribute("content", stored === "dark" || stored === "light" ? stored : "light dark");
     }
     var btn = document.getElementById("theme-toggle-btn");
+    var lbl = document.getElementById("theme-toggle-label");
+    var eff = effectiveScheme(stored);
+    var nextText = eff === "dark" ? "Switch to light theme" : "Switch to dark theme";
     if (btn) {
-      var eff = effectiveScheme(scheme);
-      btn.textContent = eff === "dark" ? "Light Mode" : "Dark Mode";
+      btn.setAttribute("aria-label", nextText);
+      btn.setAttribute("title", nextText);
+    }
+    if (lbl) {
+      lbl.textContent = nextText;
     }
   }
 
@@ -35,11 +45,16 @@
     var btn = document.getElementById("theme-toggle-btn");
     if (btn) {
       btn.addEventListener("click", function () {
-        var next = effectiveScheme(readStoredScheme()) === "dark" ? "light" : "dark";
+        var target = effectiveScheme(readStoredScheme()) === "dark" ? "light" : "dark";
+        var sys = systemScheme();
         try {
-          localStorage.setItem(STORAGE_KEY, next);
+          if (target === sys) {
+            localStorage.removeItem(STORAGE_KEY);
+          } else {
+            localStorage.setItem(STORAGE_KEY, target);
+          }
         } catch (e) {}
-        applyColorScheme(next);
+        applyColorScheme(target === sys ? null : target);
       });
     }
   });
@@ -47,9 +62,4 @@
   window.addEventListener("storage", function (ev) {
     if (ev.key === STORAGE_KEY) applyColorScheme(readStoredScheme());
   });
-  if (mql && mql.addEventListener) {
-    mql.addEventListener("change", function () {
-      if (!readStoredScheme()) applyColorScheme(null);
-    });
-  }
 })();

@@ -4,6 +4,20 @@ All notable changes to LaneBox are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-13
+
+### Added
+
+- **Raycast Pure-Black / Light Console & Workbench Overhaul (`lanebox/web/*`)**:
+  - Upgraded CSS design tokens (`tokens.css`) and two-state `color-scheme` switcher (`theme.js` / `index.html`) supporting `light-dark(...)` plus `@supports` fallback, CSS-driven sun/moon icons, and crisp Raycast pure-black (`#000000`) dark theme.
+  - Added sticky translucent topbar navigation, SVG app icon (`/favicon.svg` / `/favicon.ico`), 5-card environment overview (active lanes, cluster memory bar, disk & CPU load, 24h deployments, TTL), and lane Routing Matrix inspector (`#matrix-dialog`).
+  - Added live SSE container log streaming (`#logs-dialog`), live build log viewer (`#job-dialog` + `/api/v1/jobs/<id>/stream`), server-side paginated & searchable **Deployment Jobs** and **Audit Trail** tables, one-click job retry, viewport-aware Popover row menus (`#row-action-popover`), Safari-compatible modal light-dismiss fallback, and non-blocking toast notifications (`#toast-region`).
+  - Enhanced XXL-JOB modal with handler search filter and collapsible advanced scheduling parameters (`block_strategy`, `timeout`, `broadcast_index`, `broadcast_total`), and Config dialog with upstream baseline inspection & `/actuator/refresh`.
+- **Paginated APIs, Job Retry, Baseline Inspection & Actuator Refresh (`lanebox/api/server.py`, `SQLiteStore`)**:
+  - Added `SQLiteStore.query_jobs_paginated`, `SQLiteStore.query_audit_paginated`, and `SQLiteStore.count_jobs_since`; deduplicated config override methods and raised `list_jobs`/`list_audit` upper limits from `200` to `2000`/`1000`.
+  - Added `POST /api/v1/jobs/<job_id>/retry`, `GET /api/v1/config/<service>/<tag>?include_baseline=1` (with secret masking via `flat_dict_to_yaml`), `POST /api/v1/config/<service>/<tag>/refresh`, and `override_counts` + `overview_summary` on `/api/v1/status`.
+  - Enriched `NodeScheduler.probe_node` (local and SSH) with `mem_total_mb`, `disk_total_gb`, `disk_used_gb`, `disk_free_gb`, `cpu_cores`, and `load1`.
+
 ## [0.5.0] - 2026-12-13
 
 ### Added
