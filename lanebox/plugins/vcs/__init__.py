@@ -1,5 +1,5 @@
 """VCS merge detection adapters for automated lane reclamation."""
 
-from .merge_detectors import GitHubMergeDetector, GitLabMergeDetector, GitLocalMergeDetector
+from .merge_detectors import GitHubMergeDetector, GitLabMergeDetector, GitLocalMergeDetector, GitSSHMergeDetector
 
-__all__ = ["GitHubMergeDetector", "GitLabMergeDetector", "GitLocalMergeDetector"]
+__all__ = ["GitHubMergeDetector", "GitLabMergeDetector", "GitLocalMergeDetector", "GitSSHMergeDetector"]

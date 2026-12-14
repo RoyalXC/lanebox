@@ -112,8 +112,14 @@ class DeployWorker:
                 return False, {"error": f"git clone failed: {(clone_proc.stderr or clone_proc.stdout).strip()[:300]}"}
             changed_files = ["pom.xml"]
 
-        sha_proc = self._run_git(["rev-parse", "--short", "HEAD"], cwd=wt_dir, timeout=10)
-        commit_sha = sha_proc.stdout.strip() if sha_proc.returncode == 0 else "HEAD"
+        sha_proc = self._run_git(["rev-parse", "--verify", "HEAD^{commit}"], cwd=wt_dir, timeout=10)
+        if sha_proc.returncode != 0 or not re.fullmatch(r"[0-9a-fA-F]{40}", sha_proc.stdout.strip()):
+            return False, {"error": "could not verify full worktree commit SHA"}
+        deployed_commit_sha = sha_proc.stdout.strip().lower()
+        short_sha_proc = self._run_git(["rev-parse", "--short", "HEAD"], cwd=wt_dir, timeout=10)
+        if short_sha_proc.returncode != 0 or not short_sha_proc.stdout.strip():
+            return False, {"error": "could not resolve short worktree commit SHA"}
+        commit_sha = short_sha_proc.stdout.strip()
         sql_changes = detect_sql_changes(
             wt_dir,
             target_commit="HEAD",
@@ -123,6 +129,7 @@ class DeployWorker:
         return True, {
             "worktree_dir": wt_dir,
             "commit_sha": commit_sha,
+            "deployed_commit_sha": deployed_commit_sha,
             "changed_files": changed_files,
             "sql_changes": sql_changes,
             "behind_base_commits": behind_commits,
@@ -192,6 +199,7 @@ class DeployWorker:
 
         wt_dir: Path = git_info["worktree_dir"]
         commit_sha: str = git_info["commit_sha"]
+        deployed_commit_sha: str = git_info["deployed_commit_sha"]
         changed_files: list[str] = git_info["changed_files"]
         sql_changes: list[str] = git_info["sql_changes"]
         behind_base_commits: int = int(git_info.get("behind_base_commits") or 0)
@@ -381,6 +389,7 @@ class DeployWorker:
                 "tag": tag,
                 "branch": branch,
                 "commit": commit_sha,
+                "deployed_commit_sha": deployed_commit_sha,
                 "operator": operator,
                 "jvm_xmx": xmx,
                 "node_id": node.id,

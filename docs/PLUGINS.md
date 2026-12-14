@@ -80,7 +80,7 @@ services:
    - Changes to `pom.xml`, `*.sql`, `application*.yml`, shared modules (`*-api`, `*-client`, `*-common`), or entity/DTO/VO/event packages automatically fall back to a full Maven build.
    - Safe implementation/controller edits run incremental `mvn compile` and atomically overlay `BOOT-INF/classes/` via `patch_spring_boot_jar`, preserving `BOOT-INF/lib/` `ZIP_STORED` alignment.
 
-### Merge Grace Windows & GitLab/GitHub Detectors
+### Merge Grace Windows & GitLab/GitHub/SSH Detectors
 
 ```yaml
 cluster:
@@ -94,15 +94,16 @@ cluster:
 
 adapters:
   vcs:
-    type: gitlab # or github
-    api_url: https://gitlab.example.test/api/v4
-    token_env: GITLAB_TOKEN
-    target_branch: main
-    projects:
-      order-service: group/order-service
+    type: git_ssh
+    target_branch: master
+    dry_run: true
+    repositories:
+      order-service: ssh://git@gitlab.example.test/group/order-service.git
 ```
 
-- When a merged MR/PR is detected, `LaneMonitor` waits `merged_grace_minutes` after `merged_at` before calling `teardown_service` and firing `merged_auto_teardown`.
+- `git_ssh` fetches `target_branch` from the configured `repositories.<service>` SSH URL with `--filter=blob:none` and checks only the complete commit graph to see whether persisted full `deployed_commit_sha` is an ancestor. Servers without blob filtering support fail closed before the fetch; blobless partial worktrees are supported. It does not use the source branch ref or the worktree's `origin` URL.
+- `dry_run: true` logs confirmed candidates and suppresses teardown. Enable `cluster.auto_teardown_merged` while dry-running so checks execute; remove `dry_run` only when ready to reclaim lanes. SSH detections always receive a persisted, deployment-scoped 30-minute grace period (or longer when configured), then recheck that the lane still has the same deployed SHA before teardown.
+- Backend `deployed_commit_sha` is recorded from verified full worktree `HEAD`; the existing short `commit` field remains unchanged for API consumers. Existing GitLab/GitHub adapters still use their merged timestamp and `merged_grace_minutes` behavior.
 - `LaneMonitor` (and `POST /api/v1/gc` / `lanectl gc`) invokes [`prune_artifacts`](../lanebox/core/artifact_gc.py) while protecting every active lane's `artifact_path`.
 
 ### Persistent Job Logs, SSE Streaming & RocketMQ Bridge

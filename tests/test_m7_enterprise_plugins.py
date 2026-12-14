@@ -21,7 +21,7 @@ import zipfile
 
 from cli import lanectl
 from lanebox.api.server import create_http_server
-from lanebox.app import build_context
+from lanebox.app import build_context, build_merge_detectors
 from lanebox.auth import CompositeAuthProvider, ForwardAuthProvider, LocalTokenAuthProvider
 from lanebox.config import load_config, validate_config_dict
 from lanebox.core.artifact_gc import prune_artifacts
@@ -36,7 +36,7 @@ from lanebox.plugins.builders.fast_patch import (
     patch_spring_boot_jar,
 )
 from lanebox.plugins.registries.nacos import NacosRegistryAdapter
-from lanebox.plugins.vcs import GitHubMergeDetector, GitLabMergeDetector
+from lanebox.plugins.vcs import GitHubMergeDetector, GitLabMergeDetector, GitLocalMergeDetector, GitSSHMergeDetector
 from lanebox.store.sqlite_store import SQLiteStore
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -379,6 +379,285 @@ services:
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_git_ssh_detector_uses_fresh_target_history_and_full_deployed_sha(self) -> None:
+        env = {**os.environ, "GIT_AUTHOR_NAME": "LaneBox", "GIT_AUTHOR_EMAIL": "lanebox@example.test",
+               "GIT_COMMITTER_NAME": "LaneBox", "GIT_COMMITTER_EMAIL": "lanebox@example.test"}
+        remote_work = self.root / "remote-work"
+        remote_work.mkdir()
+        subprocess.run(["git", "init", "-b", "master", str(remote_work)], check=True, capture_output=True)
+
+        def commit(path: Path, name: str, content: str) -> str:
+            (path / name).write_text(content, encoding="utf-8")
+            subprocess.run(["git", "-C", str(path), "add", name], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(path), "commit", "-m", name], check=True, capture_output=True, env=env)
+            return subprocess.check_output(["git", "-C", str(path), "rev-parse", "HEAD"], text=True).strip()
+
+        base_sha = commit(remote_work, "base.txt", "base\n")
+        subprocess.run(["git", "-C", str(remote_work), "checkout", "-b", "feature"], check=True, capture_output=True)
+        feature_sha = commit(remote_work, "feature.txt", "feature\n")
+        subprocess.run(["git", "-C", str(remote_work), "checkout", "master"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(remote_work), "merge", "--no-ff", "feature", "-m", "merge feature"],
+                       check=True, capture_output=True, env=env)
+        bare = self.root / "trusted.git"
+        subprocess.run(["git", "-C", str(remote_work), "checkout", "-b", "unmerged", base_sha], check=True, capture_output=True)
+        unmerged_sha = commit(remote_work, "unmerged.txt", "not in master\n")
+        subprocess.run(["git", "-C", str(remote_work), "checkout", "master"], check=True, capture_output=True)
+        subprocess.run(["git", "clone", "--bare", str(remote_work), str(bare)], check=True, capture_output=True)
+        subprocess.run(["git", "--git-dir", str(bare), "config", "uploadpack.allowFilter", "true"], check=True, capture_output=True)
+        deployed = self.root / "deployed"
+        subprocess.run(["git", "clone", str(bare), str(deployed)], check=True, capture_output=True)
+        ssh_url = "ssh://git@trusted.example.test/team/repository.git"
+        real_run = subprocess.run
+
+        def local_remote_run(command, *args, **kwargs):
+            cmd = list(command)
+            if len(cmd) > 3 and cmd[0] == "git" and "fetch" in cmd:
+                cmd[cmd.index(ssh_url)] = str(bare)
+            return real_run(cmd, *args, **kwargs)
+
+        detector = GitSSHMergeDetector({"orders": ssh_url}, target_branch="master")
+        # Mirror deploy sync's fetch-then-diff/reset window: FETCH_HEAD identifies feature.
+        subprocess.run(["git", "-C", str(deployed), "fetch", "origin", "feature"], check=True, capture_output=True)
+        fetch_head_before = (deployed / ".git" / "FETCH_HEAD").read_bytes()
+        build_commit_before = subprocess.check_output(["git", "-C", str(deployed), "rev-parse", "FETCH_HEAD"], text=True).strip()
+        with patch("lanebox.plugins.vcs.merge_detectors.subprocess.run", side_effect=local_remote_run):
+            result = detector.is_merged(service="orders", branch="feature", commit_sha=feature_sha,
+                                        worktree_dir=str(deployed))
+            self.assertTrue(result["merged"])
+            self.assertEqual(result["source"], "git_ssh")
+            self.assertEqual((deployed / ".git" / "FETCH_HEAD").read_bytes(), fetch_head_before)
+            self.assertEqual(subprocess.check_output(["git", "-C", str(deployed), "rev-parse", "FETCH_HEAD"], text=True).strip(), build_commit_before)
+            self.assertTrue(any(ref.startswith("refs/lanebox/merge-target/") for ref in
+                                subprocess.check_output(["git", "-C", str(deployed), "for-each-ref", "--format=%(refname)", "refs/lanebox"], text=True).splitlines()))
+            subprocess.run(["git", "-C", str(deployed), "reset", "--hard", "FETCH_HEAD"], check=True, capture_output=True)
+            self.assertEqual(subprocess.check_output(["git", "-C", str(deployed), "rev-parse", "HEAD"], text=True).strip(), build_commit_before)
+            self.assertFalse(detector.is_merged(service="orders", branch="feature", commit_sha="abc",
+                                                worktree_dir=str(deployed))["merged"])
+            missing_commit = detector.is_merged(service="orders", branch="feature", commit_sha="f" * 40,
+                                                worktree_dir=str(deployed))
+            self.assertFalse(missing_commit["merged"])
+            self.assertEqual(missing_commit["reason"], "deployed_commit_missing")
+            self.assertFalse(detector.is_merged(service="wrong-service", branch="feature", commit_sha=feature_sha,
+                                                worktree_dir=str(deployed))["merged"])
+        blobless = self.root / "blobless-deployed"
+        subprocess.run(["git", "clone", "--filter=blob:none", "--no-checkout", "--branch", "feature",
+                        f"file://{bare}", str(blobless)], check=True, capture_output=True)
+        self.assertEqual(subprocess.check_output(["git", "-C", str(blobless), "config", "--get", "remote.origin.promisor"], text=True).strip(), "true")
+        missing_before = subprocess.check_output(
+            ["git", "-C", str(blobless), "rev-list", "--objects", "--missing=print", "HEAD"], text=True
+        ).splitlines()
+        missing_blobs_before = {line[1:] for line in missing_before if line.startswith("?")}
+        self.assertTrue(missing_blobs_before)
+        with patch("lanebox.plugins.vcs.merge_detectors.subprocess.run", side_effect=local_remote_run):
+            blobless_result = detector.is_merged(service="orders", branch="feature", commit_sha=feature_sha,
+                                                 worktree_dir=str(blobless))
+        self.assertTrue(blobless_result["merged"])
+        subprocess.run(["git", "-C", str(blobless), "fetch", "--filter=blob:none", "origin", "unmerged"],
+                       check=True, capture_output=True)
+        with patch("lanebox.plugins.vcs.merge_detectors.subprocess.run", side_effect=local_remote_run):
+            blobless_negative = detector.is_merged(service="orders", branch="unmerged", commit_sha=unmerged_sha,
+                                                   worktree_dir=str(blobless))
+        self.assertFalse(blobless_negative["merged"])
+        self.assertEqual(blobless_negative["reason"], "not_ancestor")
+        missing_after = subprocess.check_output(
+            ["git", "-C", str(blobless), "rev-list", "--objects", "--missing=print", "HEAD"], text=True
+        ).splitlines()
+        missing_blobs_after = {line[1:] for line in missing_after if line.startswith("?")}
+        self.assertEqual(missing_blobs_after, missing_blobs_before)
+        with patch("lanebox.plugins.vcs.merge_detectors.subprocess.run", side_effect=OSError("private remote detail")):
+            failed = detector.is_merged(service="orders", branch="feature", commit_sha=feature_sha,
+                                        worktree_dir=str(deployed))
+        self.assertFalse(failed["merged"])
+        self.assertEqual(failed["reason"], "git_command_error")
+        def failed_fetch(command, *args, **kwargs):
+            cmd = list(command)
+            if cmd[0] == "git" and "fetch" in cmd:
+                return subprocess.CompletedProcess(cmd, 1, "", "sensitive remote error")
+            return real_run(cmd, *args, **kwargs)
+        with patch("lanebox.plugins.vcs.merge_detectors.subprocess.run", side_effect=failed_fetch):
+            fetch_failed = detector.is_merged(service="orders", branch="feature", commit_sha=feature_sha,
+                                              worktree_dir=str(deployed))
+        self.assertFalse(fetch_failed["merged"])
+        self.assertEqual(fetch_failed["reason"], "fetch_failed")
+
+        unsupported_worktree = self.root / "unsupported-filter-worktree"
+        subprocess.run(["git", "clone", str(bare), str(unsupported_worktree)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(unsupported_worktree), "fetch", "origin", "feature"], check=True, capture_output=True)
+        unsupported_detector = GitSSHMergeDetector({"orders": ssh_url}, target_branch="master")
+        fetch_head_before_probe = (unsupported_worktree / ".git" / "FETCH_HEAD").read_bytes()
+
+        def unsupported_filter_probe(command, *args, **kwargs):
+            cmd = list(command)
+            if "fetch" in cmd and "--dry-run" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, "", "warning: filtering not recognized by server, ignoring\n")
+            if ssh_url in cmd:
+                cmd[cmd.index(ssh_url)] = str(bare)
+            return real_run(cmd, *args, **kwargs)
+
+        with patch("lanebox.plugins.vcs.merge_detectors.subprocess.run", side_effect=unsupported_filter_probe):
+            unsupported = unsupported_detector.is_merged(service="orders", branch="feature", commit_sha=feature_sha,
+                                                         worktree_dir=str(unsupported_worktree))
+        self.assertFalse(unsupported["merged"])
+        self.assertEqual(unsupported["reason"], "blob_filter_unsupported")
+        self.assertEqual((unsupported_worktree / ".git" / "FETCH_HEAD").read_bytes(), fetch_head_before_probe)
+        self.assertEqual(subprocess.check_output(
+            ["git", "-C", str(unsupported_worktree), "for-each-ref", "--format=%(refname)", "refs/lanebox/merge-target"], text=True
+        ).strip(), "")
+
+        shallow = self.root / "shallow"
+        subprocess.run(["git", "clone", "--depth", "1", f"file://{bare}", str(shallow)], check=True, capture_output=True)
+        with patch("lanebox.plugins.vcs.merge_detectors.subprocess.run", side_effect=local_remote_run):
+            shallow_result = detector.is_merged(service="orders", branch="feature", commit_sha=feature_sha,
+                                                 worktree_dir=str(shallow))
+        self.assertFalse(shallow_result["merged"])
+        self.assertEqual(shallow_result["reason"], "shallow_or_unverifiable_repository")
+
+    def test_git_ssh_assembly_and_monitor_ignore_stale_local_merge_confirmation(self) -> None:
+        env = {**os.environ, "GIT_AUTHOR_NAME": "LaneBox", "GIT_AUTHOR_EMAIL": "lanebox@example.test",
+               "GIT_COMMITTER_NAME": "LaneBox", "GIT_COMMITTER_EMAIL": "lanebox@example.test"}
+        remote_work = self.root / "monitor-remote-work"
+        remote_work.mkdir()
+        subprocess.run(["git", "init", "-b", "master", str(remote_work)], check=True, capture_output=True)
+
+        def commit(path: Path, filename: str, content: str) -> str:
+            (path / filename).write_text(content, encoding="utf-8")
+            subprocess.run(["git", "-C", str(path), "add", filename], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(path), "commit", "-m", filename], check=True, capture_output=True, env=env)
+            return subprocess.check_output(["git", "-C", str(path), "rev-parse", "HEAD"], text=True).strip()
+
+        base_sha = commit(remote_work, "base.txt", "base\n")
+        subprocess.run(["git", "-C", str(remote_work), "checkout", "-b", "feature"], check=True, capture_output=True)
+        feature_sha = commit(remote_work, "feature.txt", "feature\n")
+        subprocess.run(["git", "-C", str(remote_work), "checkout", "master"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(remote_work), "merge", "--no-ff", "feature", "-m", "merge feature"],
+                       check=True, capture_output=True, env=env)
+        merged_sha = subprocess.check_output(["git", "-C", str(remote_work), "rev-parse", "HEAD"], text=True).strip()
+        bare = self.root / "monitor-trusted.git"
+        subprocess.run(["git", "clone", "--bare", str(remote_work), str(bare)], check=True, capture_output=True)
+        subprocess.run(["git", "--git-dir", str(bare), "config", "uploadpack.allowFilter", "true"], check=True, capture_output=True)
+        deployed = self.root / "monitor-deployed"
+        subprocess.run(["git", "clone", str(bare), str(deployed)], check=True, capture_output=True)
+        # A deployment worktree retains this old positive ref after the trusted remote moves back.
+        ssh_url = "ssh://git@trusted.example.test/team/orders.git"
+        local_run = subprocess.run
+
+        def map_remote(command, *args, **kwargs):
+            cmd = list(command)
+            if cmd and cmd[0] == "git" and ssh_url in cmd:
+                cmd[cmd.index(ssh_url)] = str(bare)
+            return local_run(cmd, *args, **kwargs)
+
+        stale_local = GitLocalMergeDetector().is_merged(
+            service="orders", branch="feature", commit_sha=feature_sha, worktree_dir=str(deployed)
+        )
+        self.assertTrue(stale_local["merged"])
+
+        empty_mapping = build_merge_detectors({"type": "git_ssh"}, [GitLocalMergeDetector()])
+        self.assertEqual([det.name for det in empty_mapping], ["git_ssh"])
+        empty_result = empty_mapping[0].is_merged(
+            service="orders", branch="feature", commit_sha=feature_sha, worktree_dir=str(deployed)
+        )
+        self.assertFalse(empty_result["merged"])
+        cfg = validate_config_dict({
+            "project": {"base_domain": "v4.example.test"},
+            "cluster": {"auto_teardown_merged": True, "merged_grace_minutes": 0},
+            "services": {"backend": {"orders": {"repo_url": ssh_url}}},
+        })
+        ctx = build_context(REPO_ROOT / "lanebox.example.yaml", self.root / "ssh-authoritative-monitor")
+        deployed_at = "2026-12-14T10:00:00+00:00"
+        prior_detection = "2026-12-14T10:05:00+00:00"
+        ctx.instances.update(lambda d: d["backend"].__setitem__("orders:feat", {
+            "service": "orders", "tag": "feat", "branch": "feature", "commit": feature_sha[:7],
+            "deployed_commit_sha": feature_sha, "deployed_at": deployed_at,
+            "merged_detected_at": prior_detection, "merged_detected_deployment_id": f"{feature_sha}:{deployed_at}",
+            "worktree_dir": str(deployed), "node_id": "node-1", "container_status": "Up",
+            "expires_at": "2099-01-01T00:00:00+00:00"}))
+        runtime = DockerRuntimeDriver(cfg, ctx.instances, ctx.store,
+                                      runner=lambda *_a, **_kw: SimpleNamespace(returncode=0, stdout="", stderr=""))
+        detectors = build_merge_detectors({
+            "type": "git_ssh", "target_branch": "master", "repositories": {"orders": ssh_url},
+        }, [GitLocalMergeDetector()])
+        # Include the old implicit fallback to verify monitor's SSH policy independently of app assembly.
+        monitor = LaneMonitor(cfg, ctx.store, ctx.instances, runtime, NodeScheduler(cfg),
+                              merge_detectors=detectors + [GitLocalMergeDetector()], work_dir=self.root)
+        now = datetime(2026, 12, 14, 12, 0, 0, tzinfo=timezone.utc)
+
+        subprocess.run(["git", "-C", str(bare), "update-ref", "refs/heads/master", base_sha], check=True, capture_output=True)
+        with patch("lanebox.plugins.vcs.merge_detectors.subprocess.run", side_effect=map_remote):
+            result = monitor.run_once(auto_reap=True, now=now)
+        self.assertNotIn("orders:feat", result["reaped"])
+        current = ctx.instances.read()["backend"]["orders:feat"]
+        self.assertNotIn("merged_detected_at", current)
+        self.assertNotIn("merged_detected_deployment_id", current)
+
+        # An SSH check error and absent deployment SHA must also invalidate old grace state.
+        ctx.instances.update(lambda d: d["backend"]["orders:feat"].update(
+            merged_detected_at=prior_detection,
+            merged_detected_deployment_id=f"{feature_sha}:{deployed_at}"))
+        with patch("lanebox.plugins.vcs.merge_detectors.subprocess.run", side_effect=OSError("private remote detail")):
+            failed = monitor.run_once(auto_reap=True, now=now + timedelta(minutes=1))
+        self.assertNotIn("orders:feat", failed["reaped"])
+        self.assertNotIn("merged_detected_at", ctx.instances.read()["backend"]["orders:feat"])
+        ctx.instances.update(lambda d: d["backend"]["orders:feat"].update(
+            deployed_commit_sha="", merged_detected_at=prior_detection,
+            merged_detected_deployment_id=f"{feature_sha}:{deployed_at}"))
+        missing_sha = monitor.run_once(auto_reap=True, now=now + timedelta(minutes=2))
+        self.assertNotIn("orders:feat", missing_sha["reaped"])
+        self.assertNotIn("merged_detected_at", ctx.instances.read()["backend"]["orders:feat"])
+
+        # A positive authoritative SSH result starts a fresh grace, then reaps after expiry.
+        def clear_positive_confirmation(doc: dict) -> None:
+            meta = doc["backend"]["orders:feat"]
+            meta["deployed_commit_sha"] = feature_sha
+            meta.pop("merged_detected_at", None)
+            meta.pop("merged_detected_deployment_id", None)
+        ctx.instances.update(clear_positive_confirmation)
+        subprocess.run(["git", "-C", str(bare), "update-ref", "refs/heads/master", merged_sha], check=True, capture_output=True)
+        with patch("lanebox.plugins.vcs.merge_detectors.subprocess.run", side_effect=map_remote):
+            first = monitor.run_once(auto_reap=True, now=now + timedelta(minutes=3))
+            self.assertNotIn("orders:feat", first["reaped"])
+            expired = monitor.run_once(auto_reap=True, now=now + timedelta(minutes=34))
+        self.assertIn("orders:feat", expired["reaped"])
+
+    def test_git_ssh_merge_confirmation_grace_is_deployment_scoped_and_dry_run(self) -> None:
+        now = datetime(2026, 12, 14, 12, 0, 0, tzinfo=timezone.utc)
+        cfg = validate_config_dict({"project": {"base_domain": "v4.example.test"},
+                                    "cluster": {"auto_teardown_merged": True, "merged_grace_minutes": 0},
+                                    "services": {"backend": {"orders": {"repo_url": "ssh://git@host.example.test/team/orders.git"}}}})
+        ctx = build_context(REPO_ROOT / "lanebox.example.yaml", self.root / "ssh-grace-data")
+        initial_sha = "a" * 40
+        ctx.instances.update(lambda d: d["backend"].__setitem__("orders:feat", {
+            "service": "orders", "tag": "feat", "branch": "feat/x", "commit": initial_sha[:7],
+            "deployed_commit_sha": initial_sha, "deployed_at": "2026-12-14T11:00:00+00:00",
+            "worktree_dir": str(self.root), "node_id": "node-1", "container_status": "Up",
+            "expires_at": "2099-01-01T00:00:00+00:00"}))
+        class _Merged(GitSSHMergeDetector):
+            def __init__(self):
+                super().__init__({})
+
+            def is_merged(self, **_kwargs):
+                return {"merged": True, "merged_at": "", "source": "git_ssh"}
+        runtime = DockerRuntimeDriver(cfg, ctx.instances, ctx.store,
+                                      runner=lambda *_a, **_kw: SimpleNamespace(returncode=0, stdout="", stderr=""))
+        monitor = LaneMonitor(cfg, ctx.store, ctx.instances, runtime, NodeScheduler(cfg),
+                              merge_detectors=[_Merged()], work_dir=self.root,
+                              merge_dry_run=True)
+        result = monitor.run_once(auto_reap=True, now=now)
+        self.assertNotIn("orders:feat", result["reaped"])
+        saved = ctx.instances.read()["backend"]["orders:feat"]
+        self.assertEqual(saved["merged_detected_deployment_id"], f"{initial_sha}:2026-12-14T11:00:00+00:00")
+        ctx.instances.update(lambda d: d["backend"]["orders:feat"].update(
+            deployed_commit_sha="b" * 40, commit="bbbbbbb"))
+        result = monitor.run_once(auto_reap=True, now=now + timedelta(minutes=31))
+        self.assertNotIn("orders:feat", result["reaped"])
+        saved = ctx.instances.read()["backend"]["orders:feat"]
+        self.assertEqual(saved["merged_detected_deployment_id"], f"{'b' * 40}:2026-12-14T11:00:00+00:00")
+        monitor.merge_dry_run = False
+        after_reset = monitor.run_once(auto_reap=True, now=now + timedelta(minutes=60))
+        self.assertNotIn("orders:feat", after_reset["reaped"])
+        after_grace = monitor.run_once(auto_reap=True, now=now + timedelta(minutes=62))
+        self.assertIn("orders:feat", after_grace["reaped"])
 
     def test_artifact_gc_nacos_soak_and_runtime_hooks(self) -> None:
         # 1. prune_artifacts protects active paths

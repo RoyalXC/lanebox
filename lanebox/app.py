@@ -22,9 +22,44 @@ from .plugins.notifiers.webhook import WebhookNotifier
 from .plugins.registries.config_proxy import ConfigRewriteRule, SpringConfigProxyAdapter
 from .plugins.registries.nacos import NacosRegistryAdapter
 from .plugins.registry import load_plugin_modules
-from .plugins.vcs import GitHubMergeDetector, GitLabMergeDetector, GitLocalMergeDetector
+from .plugins.vcs import GitHubMergeDetector, GitLabMergeDetector, GitLocalMergeDetector, GitSSHMergeDetector
 from .store.instances_repo import InstancesRepo
 from .store.sqlite_store import SQLiteStore
+
+
+def build_merge_detectors(vcs_cfg: dict, plugin_detectors: list[object] | None = None) -> list[object]:
+    """Build monitor detectors, keeping configured SSH mode authoritative and fail-closed."""
+    vtype = str(vcs_cfg.get("type") or "").strip().lower()
+    if vtype == "git_ssh":
+        repositories = vcs_cfg.get("repositories")
+        return [
+            GitSSHMergeDetector(
+                repositories if isinstance(repositories, dict) else {},
+                target_branch=str(vcs_cfg.get("target_branch") or "master"),
+            )
+        ]
+
+    detectors = list(plugin_detectors or [])
+    if vtype == "gitlab" and vcs_cfg.get("api_url"):
+        detectors.append(
+            GitLabMergeDetector(
+                str(vcs_cfg.get("api_url")),
+                vcs_cfg.get("projects") or str(vcs_cfg.get("project_path") or ""),
+                token_env=str(vcs_cfg.get("token_env") or "GITLAB_TOKEN"),
+                target_branch=str(vcs_cfg.get("target_branch") or "main"),
+            )
+        )
+    elif vtype == "github" and vcs_cfg.get("repos"):
+        detectors.append(
+            GitHubMergeDetector(
+                vcs_cfg.get("repos"),
+                api_url=str(vcs_cfg.get("api_url") or "https://api.github.com"),
+                token_env=str(vcs_cfg.get("token_env") or "GITHUB_TOKEN"),
+                target_branch=str(vcs_cfg.get("target_branch") or "main"),
+            )
+        )
+    detectors.append(GitLocalMergeDetector())
+    return detectors
 
 
 def build_context(
@@ -220,28 +255,9 @@ def main(argv: list[str] | None = None) -> int:
         monitor: LaneMonitor | None = None
         if float(args.monitor_interval or 0) > 0:
             assert ctx.runtime is not None and ctx.scheduler is not None
-            detectors: list[object] = list(ctx.plugin_registry.merge_detectors) if ctx.plugin_registry else []
             vcs_cfg = ctx.cfg.adapters.get("vcs") or {}
-            vtype = str(vcs_cfg.get("type") or "").strip().lower()
-            if vtype == "gitlab" and vcs_cfg.get("api_url"):
-                detectors.append(
-                    GitLabMergeDetector(
-                        str(vcs_cfg.get("api_url")),
-                        vcs_cfg.get("projects") or str(vcs_cfg.get("project_path") or ""),
-                        token_env=str(vcs_cfg.get("token_env") or "GITLAB_TOKEN"),
-                        target_branch=str(vcs_cfg.get("target_branch") or "main"),
-                    )
-                )
-            elif vtype == "github" and vcs_cfg.get("repos"):
-                detectors.append(
-                    GitHubMergeDetector(
-                        vcs_cfg.get("repos"),
-                        api_url=str(vcs_cfg.get("api_url") or "https://api.github.com"),
-                        token_env=str(vcs_cfg.get("token_env") or "GITHUB_TOKEN"),
-                        target_branch=str(vcs_cfg.get("target_branch") or "main"),
-                    )
-                )
-            detectors.append(GitLocalMergeDetector())
+            plugin_detectors = list(ctx.plugin_registry.merge_detectors) if ctx.plugin_registry else []
+            detectors = build_merge_detectors(vcs_cfg, plugin_detectors)
             monitor = LaneMonitor(
                 ctx.cfg,
                 ctx.store,
@@ -253,6 +269,7 @@ def main(argv: list[str] | None = None) -> int:
                 artifacts_root=ctx.artifacts_root,
                 interval_sec=float(args.monitor_interval),
                 work_dir=ctx.work_dir,
+                merge_dry_run=bool(vcs_cfg.get("dry_run", False)),
             )
             monitor.start()
         print(f"LaneBox control plane listening on http://{args.host}:{args.port}", flush=True)

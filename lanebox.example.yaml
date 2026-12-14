@@ -75,6 +75,13 @@ services:
       inject_overlay: true
 
 adapters:
+  # Optional SSH ancestry detector. Dry-run records candidates but never tears down lanes.
+  # vcs:
+  #   type: git_ssh
+  #   target_branch: master
+  #   dry_run: true
+  #   repositories:
+  #     auth-service: ssh://git@example.org/example-org/auth-service.git
   config_proxy:
     enabled: true
     upstream_url: http://127.0.0.1:8888

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import logging
 from pathlib import Path
 import shutil
 import threading
@@ -10,13 +11,15 @@ from typing import Any
 
 from ..config import LaneBoxConfig
 from ..plugins.base import Notifier
-from ..plugins.vcs import GitLocalMergeDetector
+from ..plugins.vcs import GitLocalMergeDetector, GitSSHMergeDetector
 from ..store.instances_repo import InstancesRepo
 from ..store.sqlite_store import SQLiteStore
 from .artifact_gc import prune_artifacts
 from .lane_lifecycle import _parse_iso
 from .runtime_driver import DockerRuntimeDriver
 from .scheduler import NodeScheduler
+
+logger = logging.getLogger(__name__)
 
 
 class LaneMonitor:
@@ -35,6 +38,7 @@ class LaneMonitor:
         artifacts_root: Path | None = None,
         interval_sec: float = 30.0,
         work_dir: Path | None = None,
+        merge_dry_run: bool = False,
     ) -> None:
         self.cfg = cfg
         self.store = store
@@ -42,10 +46,11 @@ class LaneMonitor:
         self.runtime = runtime
         self.scheduler = scheduler
         self.notifiers = list(notifiers or [])
-        self.merge_detectors = list(merge_detectors) if merge_detectors else [GitLocalMergeDetector()]
+        self.merge_detectors = list(merge_detectors) if merge_detectors is not None else [GitLocalMergeDetector()]
         self.artifacts_root = artifacts_root
         self.interval_sec = max(1.0, float(interval_sec or 30.0))
         self.work_dir = work_dir
+        self.merge_dry_run = bool(merge_dry_run)
         self._stop_evt = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -95,10 +100,13 @@ class LaneMonitor:
 
             if self.cfg.cluster.auto_teardown_merged and auto_reap and not meta.get("demo_static"):
                 wt_raw = str(meta.get("worktree_dir") or "").strip()
-                csha = str(meta.get("commit") or "").strip()
+                ssh_detectors = [det for det in self.merge_detectors if isinstance(det, GitSSHMergeDetector)]
+                ssh_detector = bool(ssh_detectors)
+                csha = str(meta.get("deployed_commit_sha") if ssh_detector else meta.get("commit") or "").strip()
                 br_name = str(meta.get("branch") or "").strip()
                 merged_res: dict[str, Any] = {}
-                for det in self.merge_detectors:
+                detectors_to_run = ssh_detectors if ssh_detector else self.merge_detectors
+                for det in detectors_to_run:
                     try:
                         cand = det.is_merged(
                             service=svc,
@@ -106,26 +114,52 @@ class LaneMonitor:
                             commit_sha=csha,
                             worktree_dir=wt_raw,
                         )
-                    except Exception:
+                    except Exception as exc:
+                        logger.warning("merge detector failed service=%s detector=%s error=%s", svc, getattr(det, "name", "unknown"), type(exc).__name__)
                         cand = {}
-                    if isinstance(cand, dict) and cand.get("merged"):
+                    if isinstance(cand, dict) and cand.get("reason") and not cand.get("merged"):
+                        logger.info("merge check inconclusive service=%s detector=%s reason=%s", svc, getattr(det, "name", "unknown"), cand.get("reason"))
+                    if (
+                        isinstance(cand, dict)
+                        and cand.get("merged")
+                        and (not ssh_detector or cand.get("source") == "git_ssh")
+                    ):
                         merged_res = cand
                         break
 
+                if ssh_detector and not merged_res and (meta.get("merged_detected_at") or meta.get("merged_detected_deployment_id")):
+                    scanned_deployment_id = f"{csha}:{meta.get('deployed_at') or ''}"
+
+                    def _clear_stale_confirmation(doc: dict[str, Any], k: str = key, did: str = scanned_deployment_id) -> None:
+                        current = (doc.get("backend") or {}).get(k)
+                        if not isinstance(current, dict):
+                            return
+                        current_id = f"{str(current.get('deployed_commit_sha') or '').strip()}:{current.get('deployed_at') or ''}"
+                        if current_id == did:
+                            current.pop("merged_detected_at", None)
+                            current.pop("merged_detected_deployment_id", None)
+
+                    self.instances.update(_clear_stale_confirmation)
+
                 if merged_res.get("merged"):
                     grace_min = int(self.cfg.cluster.merged_grace_minutes or 0)
+                    if merged_res.get("source") == "git_ssh":
+                        grace_min = max(30, grace_min)
+                    deployment_id = f"{csha}:{meta.get('deployed_at') or ''}"
                     should_reap_now = True
                     if grace_min > 0:
-                        merged_at_dt = _parse_iso(str(merged_res.get("merged_at") or "")) or _parse_iso(
-                            str(meta.get("merged_detected_at") or "")
-                        )
+                        stored_id = str(meta.get("merged_detected_deployment_id") or "")
+                        merged_at_dt = None if merged_res.get("source") == "git_ssh" else _parse_iso(str(merged_res.get("merged_at") or ""))
+                        if stored_id == deployment_id:
+                            merged_at_dt = merged_at_dt or _parse_iso(str(meta.get("merged_detected_at") or ""))
                         if merged_at_dt is None:
                             det_iso = cur_now.isoformat(timespec="seconds")
 
-                            def _mark_detected(doc: dict[str, Any], k: str = key, ts: str = det_iso) -> None:
+                            def _mark_detected(doc: dict[str, Any], k: str = key, ts: str = det_iso, did: str = deployment_id) -> None:
                                 m = (doc.get("backend") or {}).get(k)
-                                if isinstance(m, dict) and not m.get("merged_detected_at"):
+                                if isinstance(m, dict) and str(m.get("deployed_commit_sha") if ssh_detector else m.get("commit") or "").strip() == csha:
                                     m["merged_detected_at"] = ts
+                                    m["merged_detected_deployment_id"] = did
 
                             self.instances.update(_mark_detected)
                             should_reap_now = False
@@ -137,11 +171,22 @@ class LaneMonitor:
                                     m = (doc.get("backend") or {}).get(k)
                                     if isinstance(m, dict):
                                         m["merged_detected_at"] = ts
+                                        m["merged_detected_deployment_id"] = deployment_id
 
                                 self.instances.update(_save_merged_ts)
                             should_reap_now = False
 
+                    if self.merge_dry_run:
+                        logger.info("merge dry-run candidate service=%s tag=%s sha=%s", svc, tag, csha[:12])
+                        should_reap_now = False
                     if should_reap_now:
+                        # Re-read immediately before teardown so a redeploy cannot inherit an old confirmation.
+                        latest = (self.instances.read().get("backend") or {}).get(key)
+                        latest_sha = str((latest or {}).get("deployed_commit_sha") if ssh_detector else (latest or {}).get("commit") or "").strip()
+                        latest_id = f"{latest_sha}:{(latest or {}).get('deployed_at') or ''}"
+                        if not isinstance(latest, dict) or latest_id != deployment_id:
+                            logger.info("merge teardown cancelled after deployment changed service=%s tag=%s", svc, tag)
+                            continue
                         sc, _ = self.runtime.teardown_service(
                             svc,
                             tag,
