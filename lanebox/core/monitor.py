@@ -286,6 +286,94 @@ class LaneMonitor:
                 )
 
         # 2. Frontend TTL check
+        ssh_detectors = [det for det in self.merge_detectors if isinstance(det, GitSSHMergeDetector)]
+        if self.cfg.cluster.auto_teardown_merged and auto_reap and ssh_detectors:
+            # Frontend state is keyed by lane tag, so include service in every confirmation
+            # identity and only use the explicit SSH repository map for that service.
+            for tag, meta in list(frontend.items()):
+                if not isinstance(meta, dict) or not tag or tag == "baseline" or meta.get("demo_static"):
+                    continue
+                service = str(meta.get("service") or "").strip()
+                sha = str(meta.get("deployed_commit_sha") or "").strip().lower()
+                deployed_at = str(meta.get("deployed_at") or "")
+                deployment_id = f"{service}:{tag}:{sha}:{deployed_at}"
+                if not service or not sha or len(sha) != 40:
+                    continue
+                merged_res: dict[str, Any] = {}
+                for detector in ssh_detectors:
+                    try:
+                        candidate = detector.is_merged(
+                            service=service, branch=str(meta.get("branch") or ""),
+                            commit_sha=sha, worktree_dir=str(meta.get("worktree_dir") or ""),
+                        )
+                    except Exception as exc:
+                        logger.warning("frontend merge detector failed service=%s error=%s", service, type(exc).__name__)
+                        candidate = {}
+                    if isinstance(candidate, dict) and candidate.get("merged") and candidate.get("source") == "git_ssh":
+                        merged_res = candidate
+                        break
+                if not merged_res:
+                    if meta.get("merged_detected_deployment_id"):
+                        def clear_frontend(doc: dict[str, Any], t: str = tag, did: str = deployment_id) -> None:
+                            current = (doc.get("frontend") or {}).get(t)
+                            if isinstance(current, dict) and f"{current.get('service', '')}:{t}:{current.get('deployed_commit_sha', '')}:{current.get('deployed_at', '')}" == did:
+                                current.pop("merged_detected_at", None)
+                                current.pop("merged_detected_deployment_id", None)
+                        self.instances.update(clear_frontend)
+                    continue
+
+                stored_id = str(meta.get("merged_detected_deployment_id") or "")
+                detected_at = _parse_iso(str(meta.get("merged_detected_at") or "")) if stored_id == deployment_id else None
+                if detected_at is None:
+                    detected_at = cur_now
+                    detected_iso = cur_now.isoformat(timespec="seconds")
+                    def mark_frontend(doc: dict[str, Any], t: str = tag, did: str = deployment_id, ts: str = detected_iso) -> None:
+                        current = (doc.get("frontend") or {}).get(t)
+                        if isinstance(current, dict) and f"{current.get('service', '')}:{t}:{current.get('deployed_commit_sha', '')}:{current.get('deployed_at', '')}" == did:
+                            current["merged_detected_at"] = ts
+                            current["merged_detected_deployment_id"] = did
+                    self.instances.update(mark_frontend)
+                    continue
+                grace_minutes = max(30, int(self.cfg.cluster.merged_grace_minutes or 0))
+                if cur_now - detected_at < timedelta(minutes=grace_minutes) or self.merge_dry_run:
+                    continue
+                if any(job.get("kind") == "frontend" and job.get("service") == service and job.get("tag") == tag
+                       and job.get("status") in ("queued", "running") for job in self.store.list_jobs(limit=2000)):
+                    continue
+
+                # Revalidate and remove the registration atomically against concurrent instance updates.
+                removed: dict[str, Any] = {}
+                def remove_frontend(doc: dict[str, Any], t: str = tag, did: str = deployment_id) -> None:
+                    current = (doc.get("frontend") or {}).get(t)
+                    current_id = (f"{current.get('service', '')}:{t}:{current.get('deployed_commit_sha', '')}:{current.get('deployed_at', '')}"
+                                  if isinstance(current, dict) else "")
+                    active_deploy = any(
+                        job.get("kind") == "frontend" and job.get("service") == service and job.get("tag") == t
+                        and job.get("status") in ("queued", "running")
+                        for job in self.store.list_jobs(limit=2000)
+                    )
+                    if current_id == did and current.get("merged_detected_deployment_id") == did and not active_deploy:
+                        removed.update(current)
+                        (doc.get("frontend") or {}).pop(t, None)
+                self.instances.update(remove_frontend)
+                if not removed:
+                    continue
+                dist = Path(str(removed.get("dist_path") or "")).resolve()
+                root = ((self.work_dir or Path.cwd()).resolve() / "frontends").resolve()
+                try:
+                    dist.relative_to(root)
+                    still_shared = any(
+                        isinstance(other, dict) and str(Path(str(other.get("dist_path") or "")).resolve()) == str(dist)
+                        for other in (self.instances.read().get("frontend") or {}).values()
+                    )
+                    if dist != root and not still_shared and dist.is_dir():
+                        shutil.rmtree(dist)
+                except (ValueError, OSError):
+                    pass
+                self.store.record_audit("system-merge-reaper", "frontend_merge_teardown", target=service, tag=tag,
+                                        detail=f"commit={sha}")
+                reaped.append(f"frontend:{service}:{tag}")
+
         for tag, fmeta in list(frontend.items()):
             if not isinstance(fmeta, dict) or not tag or tag == "baseline":
                 continue

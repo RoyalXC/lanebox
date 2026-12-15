@@ -201,7 +201,9 @@ class M5ProductionLoopTests(unittest.TestCase):
         )
         self.assertEqual(c_fe, 202)
         self.assertEqual(r_fe["job"]["status"], "succeeded")
-        self.assertIn("feat-sql-billing", ctx.instances.read()["frontend"])
+        fe_meta = ctx.instances.read()["frontend"]["feat-sql-billing"]
+        self.assertIn("deployed_commit_sha", fe_meta)
+        self.assertRegex(fe_meta["deployed_commit_sha"], r"^[0-9a-f]{40}$")
 
         # Full lane teardown cleans docker + instances + worktrees + xxl cache
         ctx.store.upsert_xxl_executor("order-service", "feat-sql-billing", "127.0.0.1", 9999, "order-service")

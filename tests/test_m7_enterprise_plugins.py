@@ -659,6 +659,59 @@ services:
         after_grace = monitor.run_once(auto_reap=True, now=now + timedelta(minutes=62))
         self.assertIn("orders:feat", after_grace["reaped"])
 
+    def test_git_ssh_frontend_reaping_is_scoped_graced_and_skips_active_deploys(self) -> None:
+        now = datetime(2026, 12, 14, 12, 0, 0, tzinfo=timezone.utc)
+        cfg = validate_config_dict({"project": {"base_domain": "v4.example.test"},
+                                    "cluster": {"auto_teardown_merged": True},
+                                    "services": {"frontend": {"web-console": {"repo_url": "ssh://git@host/team/web.git"}}}})
+        ctx = build_context(REPO_ROOT / "lanebox.example.yaml", self.root / "frontend-ssh-reap")
+        sha = "a" * 40
+        dist = self.root / "frontends" / "feat"
+        dist.mkdir(parents=True)
+        (dist / "index.html").write_text("app", encoding="utf-8")
+        ctx.instances.update(lambda d: d["frontend"].update({
+            "feat": {"service": "web-console", "tag": "feat", "branch": "feat/x", "commit": sha[:7],
+                     "deployed_commit_sha": sha, "deployed_at": "2026-12-14T11:00:00+00:00",
+                     "worktree_dir": str(self.root), "dist_path": str(dist), "expires_at": "2099-01-01T00:00:00+00:00"},
+            "baseline": {"service": "web-console", "tag": "baseline", "deployed_commit_sha": sha,
+                         "deployed_at": "2026-12-14T11:00:00+00:00", "dist_path": str(dist)},
+            "other": {"service": "admin-ui", "tag": "other", "branch": "feat/y", "deployed_commit_sha": sha,
+                      "deployed_at": "2026-12-14T11:00:00+00:00", "dist_path": str(self.root / "frontends" / "other")}}))
+        backend_meta = {"service": "web-console", "tag": "feat", "deployed_commit_sha": "b" * 40,
+                        "deployed_at": "2026-12-14T11:00:00+00:00", "expires_at": "2099-01-01T00:00:00+00:00"}
+        ctx.instances.update(lambda d: d["backend"].__setitem__("web-console:feat", backend_meta))
+
+        class _Merged(GitSSHMergeDetector):
+            def __init__(self):
+                super().__init__({"web-console": "ssh://git@host/team/web.git"})
+
+            def is_merged(self, **kwargs):
+                return {"merged": kwargs["service"] == "web-console" and kwargs["commit_sha"] == sha,
+                        "source": "git_ssh"}
+
+        runtime = DockerRuntimeDriver(cfg, ctx.instances, ctx.store,
+                                      runner=lambda *_a, **_kw: SimpleNamespace(returncode=0, stdout="", stderr=""))
+        monitor = LaneMonitor(cfg, ctx.store, ctx.instances, runtime, NodeScheduler(cfg),
+                              merge_detectors=[_Merged()], work_dir=self.root)
+        first = monitor.run_once(now=now)
+        self.assertNotIn("frontend:web-console:feat", first["reaped"])
+        self.assertEqual(ctx.instances.read()["frontend"]["feat"]["merged_detected_deployment_id"],
+                         f"web-console:feat:{sha}:2026-12-14T11:00:00+00:00")
+        ctx.store.upsert_job("frontend-in-flight", kind="frontend", service="web-console", tag="feat", status="running")
+        blocked = monitor.run_once(now=now + timedelta(minutes=31))
+        self.assertNotIn("frontend:web-console:feat", blocked["reaped"])
+        self.assertIn("feat", ctx.instances.read()["frontend"])
+        ctx.store.upsert_job("frontend-in-flight", kind="frontend", service="web-console", tag="feat", status="succeeded")
+        reaped = monitor.run_once(now=now + timedelta(minutes=32))
+        self.assertIn("frontend:web-console:feat", reaped["reaped"])
+        current = ctx.instances.read()["frontend"]
+        self.assertNotIn("feat", current)
+        self.assertIn("baseline", current)
+        self.assertIn("other", current)
+        self.assertIn("web-console:feat", ctx.instances.read()["backend"])
+        self.assertTrue(dist.exists())  # baseline still references the shared output directory.
+        self.assertEqual(ctx.store.list_audit(limit=10)[0]["operator"], "system-merge-reaper")
+
     def test_artifact_gc_nacos_soak_and_runtime_hooks(self) -> None:
         # 1. prune_artifacts protects active paths
         art_root = self.root / "artifacts"

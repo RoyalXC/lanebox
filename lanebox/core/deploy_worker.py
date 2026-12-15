@@ -245,6 +245,7 @@ class DeployWorker:
                     "tag": tag,
                     "branch": branch,
                     "commit": commit_sha,
+                    "deployed_commit_sha": deployed_commit_sha,
                     "operator": operator,
                     "dist_path": str(dest_dist),
                     "worktree_dir": str(wt_dir),
