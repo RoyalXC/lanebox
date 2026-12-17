@@ -9,7 +9,7 @@ from pathlib import Path
 import secrets
 import sqlite3
 import threading
-from typing import Any
+from typing import Any, Callable
 
 
 def now_iso() -> str:
@@ -21,7 +21,9 @@ class SQLiteStore:
 
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
-        self._lock = threading.Lock()
+        # Guarded lifecycle transitions may call store cleanup/audit methods while
+        # excluding new deployment jobs. Keep that entire transition reentrant.
+        self._lock = threading.RLock()
         self.init_db()
 
     def _connect(self) -> sqlite3.Connection:
@@ -763,6 +765,22 @@ class SQLiteStore:
             finally:
                 conn.close()
         return [dict(r) for r in rows]
+
+    def run_if_no_active_job(self, *, kind: str, service: str, tag: str, operation: Callable[[], Any]) -> tuple[bool, Any]:
+        """Run a guarded state transition while deploy-job creation is excluded."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                active = conn.execute(
+                    "SELECT 1 FROM jobs WHERE kind = ? AND service = ? AND tag = ? "
+                    "AND status IN ('queued', 'running') LIMIT 1",
+                    (kind, service, tag),
+                ).fetchone()
+            finally:
+                conn.close()
+            if active:
+                return False, None
+            return True, operation()
 
     def query_jobs_paginated(
         self,
