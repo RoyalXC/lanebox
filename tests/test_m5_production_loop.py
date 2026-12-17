@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import http.server
 import json
@@ -10,6 +11,7 @@ import socketserver
 import subprocess
 import tempfile
 import threading
+import time
 from types import SimpleNamespace
 import unittest
 import urllib.error
@@ -125,7 +127,11 @@ class M5ProductionLoopTests(unittest.TestCase):
                 "order-service": replace(cfg.backend_services["order-service"], repo_url=str(repo_dir)),
             },
             frontend_services={
-                "web-console": replace(cfg.frontend_services["web-console"], repo_url=str(repo_dir)),
+                "web-console": replace(
+                    cfg.frontend_services["web-console"],
+                    repo_url=str(repo_dir),
+                    frontend_versions_root=str(self.root / "nginx" / "front" / "versions"),
+                ),
             },
         )
         data_dir = self.root / "data"
@@ -204,6 +210,64 @@ class M5ProductionLoopTests(unittest.TestCase):
         fe_meta = ctx.instances.read()["frontend"]["feat-sql-billing"]
         self.assertIn("deployed_commit_sha", fe_meta)
         self.assertRegex(fe_meta["deployed_commit_sha"], r"^[0-9a-f]{40}$")
+        expected_dist = self.root / "nginx" / "front" / "versions" / "feat-sql-billing"
+        self.assertEqual(Path(fe_meta["dist_path"]), expected_dist.resolve())
+        self.assertTrue((expected_dist / "index.html").is_file())
+
+        # Re-deploying the same service/tag must replace the built identity and clear old merge markers.
+        first_deployment_sha = fe_meta["deployed_commit_sha"]
+        ctx.instances.update(lambda d: d["frontend"]["feat-sql-billing"].update(
+            merged_detected_at="2026-12-14T10:00:00+00:00",
+            merged_detected_deployment_id=f"web-console:feat-sql-billing:{first_deployment_sha}:old"))
+        (repo_dir / "dist" / "index.html").write_text("<html>second build</html>", encoding="utf-8")
+        subprocess.run(["git", "add", "dist/index.html"], cwd=str(repo_dir), check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "second frontend build"], cwd=str(repo_dir), check=True, capture_output=True)
+        c_fe2, r_fe2 = pipe.submit(
+            kind="frontend", service="web-console", branch="feat/sql-billing", operator="alice", run_async=False,
+        )
+        self.assertEqual(c_fe2, 202)
+        self.assertEqual(r_fe2["job"]["status"], "succeeded")
+        fe_meta2 = ctx.instances.read()["frontend"]["feat-sql-billing"]
+        self.assertNotEqual(fe_meta2["deployed_commit_sha"], first_deployment_sha)
+        self.assertEqual(fe_meta2["commit"], fe_meta2["deployed_commit_sha"][:7])
+        self.assertEqual(fe_meta2["deployment_id"], r_fe2["job"]["job_id"])
+        self.assertEqual(Path(fe_meta2["worktree_dir"]),
+                         (self.root / "ws" / "worktrees" / "web-console" / "feat-sql-billing").resolve())
+        self.assertNotIn("merged_detected_at", fe_meta2)
+        self.assertIn("second build", (expected_dist / "index.html").read_text(encoding="utf-8"))
+
+        # Concurrent same-tag jobs must not mutate one another's worktree or static output.
+        active_builds = 0
+        max_active_builds = 0
+        active_lock = threading.Lock()
+
+        def _slow_cmd(cmd: list[str], **kw):
+            nonlocal active_builds, max_active_builds
+            if cmd[0] == "pnpm":
+                with active_lock:
+                    active_builds += 1
+                    max_active_builds = max(max_active_builds, active_builds)
+                time.sleep(0.05)
+                with active_lock:
+                    active_builds -= 1
+                return SimpleNamespace(returncode=0, stdout="DONE dist", stderr="")
+            return _fake_cmd(cmd, **kw)
+
+        worker._cmd_runner = _slow_cmd
+        def _submit_concurrent(_: int):
+            return pipe.submit(kind="frontend", service="web-console", branch="feat/sql-billing",
+                               operator="alice", run_async=False)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            concurrent_results = list(pool.map(_submit_concurrent, (1, 2)))
+        self.assertTrue(all(status == 202 and result["job"]["status"] == "succeeded"
+                            for status, result in concurrent_results))
+        self.assertEqual(max_active_builds, 1)
+        current_fe = ctx.instances.read()["frontend"]["feat-sql-billing"]
+        worktree_head = subprocess.check_output(
+            ["git", "-C", current_fe["worktree_dir"], "rev-parse", "HEAD"], text=True,
+        ).strip()
+        self.assertEqual(current_fe["deployed_commit_sha"], worktree_head)
+        self.assertIn("second build", (expected_dist / "index.html").read_text(encoding="utf-8"))
 
         # Full lane teardown cleans docker + instances + worktrees + xxl cache
         ctx.store.upsert_xxl_executor("order-service", "feat-sql-billing", "127.0.0.1", 9999, "order-service")

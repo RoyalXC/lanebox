@@ -444,50 +444,86 @@ class DockerRuntimeDriver:
         *,
         operator: str = "unknown",
         work_dir: Path | None = None,
+        expected_metadata: dict[str, Any] | None = None,
     ) -> tuple[int, dict[str, Any]]:
-        """Stop/remove a backend container, clear metadata + XXL cache, and optionally prune worktree."""
+        """Remove a service; automatic callers may fence against redeploys and active jobs."""
         err = self._validate_target(service, tag)
         if err:
             return err
-        inst = self.instances.read()
-        meta = (inst.get("backend") or {}).get(f"{service}:{tag}")
-        if not isinstance(meta, dict):
-            return int(HTTPStatus.NOT_FOUND), {"error": f"instance not found: {service}:{tag}"}
-
-        node = self._find_node(str(meta.get("node_id") or meta.get("node") or "node-1"))
-        assert node is not None
-        cname = self.resolve_container_name(service, tag, meta)
-        try:
-            self.run_on_node(node, ["docker", "rm", "-f", cname], timeout=20)
-            if node.mode == "ssh" and node.ip not in ("", "127.0.0.1", "localhost"):
-                self.run_on_node(node, ["rm", "-rf", f"/opt/lanebox/artifacts/{service}/{tag}"], timeout=15)
-        except FileNotFoundError:
-            pass
+        result: dict[str, Any] = {}
+        identity_fields = (
+            "service", "tag", "deployed_commit_sha", "commit", "deployed_at", "deployment_id",
+            "branch", "node_id", "node", "container_name", "container", "worktree_dir", "artifact_path",
+        )
 
         def _remove(doc: dict[str, Any]) -> None:
-            (doc.get("backend") or {}).pop(f"{service}:{tag}", None)
-
-        self.instances.update(_remove)
-        self.store.delete_xxl_executor(service, tag)
-
-        if work_dir is not None:
-            wroot = work_dir.resolve()
-            wt = (wroot / "worktrees" / service / tag).resolve()
+            meta = (doc.get("backend") or {}).get(f"{service}:{tag}")
+            if not isinstance(meta, dict):
+                result.update(status=HTTPStatus.NOT_FOUND, error="instance not found")
+                return
+            if expected_metadata is not None and any(meta.get(k) != expected_metadata.get(k) for k in identity_fields):
+                result.update(status=HTTPStatus.CONFLICT, error="deployment changed")
+                return
+            node = self._find_node(str(meta.get("node_id") or meta.get("node") or "node-1"))
+            if node is None:
+                result.update(status=HTTPStatus.CONFLICT, error="deployment node not found")
+                return
+            cname = self.resolve_container_name(service, tag, meta)
             try:
-                wt.relative_to(wroot)
-                if wt.is_dir():
-                    shutil.rmtree(wt, ignore_errors=True)
-            except ValueError:
-                pass
+                proc = self.run_on_node(node, ["docker", "rm", "-f", cname], timeout=20)
+                if proc.returncode != 0:
+                    result.update(status=HTTPStatus.BAD_GATEWAY, error="container removal failed")
+                    return
+                if node.mode == "ssh" and node.ip not in ("", "127.0.0.1", "localhost"):
+                    self.run_on_node(node, ["rm", "-rf", f"/opt/lanebox/artifacts/{service}/{tag}"], timeout=15)
+            except (OSError, subprocess.TimeoutExpired):
+                result.update(status=HTTPStatus.BAD_GATEWAY, error="container removal unavailable")
+                return
 
-        self.store.record_audit(
-            operator,
-            "service_teardown",
-            target=service,
-            tag=tag,
-            node_id=node.id,
-            detail=f"container={cname}",
-        )
+            if work_dir is not None:
+                wroot = work_dir.resolve()
+                wt = (wroot / "worktrees" / service / tag).resolve()
+                try:
+                    wt.relative_to(wroot)
+                    if wt.is_dir():
+                        shutil.rmtree(wt, ignore_errors=True)
+                except ValueError:
+                    pass
+            (doc.get("backend") or {}).pop(f"{service}:{tag}", None)
+            result.update(status=HTTPStatus.OK, container=cname, node_id=node.id)
+
+        def operation() -> None:
+            # Hold the instance lock through resource removal and unregistering, not
+            # just the identity read. Job insertion is also excluded for auto-reaping.
+            self.instances.update(_remove)
+            if result.get("status") == HTTPStatus.OK:
+                # Also fence ancillary registrations and the success audit: a new
+                # deployment must not lose its freshly registered XXL executor.
+                self.store.delete_xxl_executor(service, tag)
+                self.store.record_audit(
+                    operator, "service_teardown", target=service, tag=tag,
+                    node_id=result["node_id"],
+                    detail=f"container={result['container']}" + (
+                        f" commit={expected_metadata.get('deployed_commit_sha') or expected_metadata.get('commit') or ''}"
+                        if expected_metadata is not None else ""
+                    ),
+                )
+
+        if expected_metadata is not None:
+            allowed, _ = self.store.run_if_no_active_job(
+                kind="backend", service=service, tag=tag, operation=operation,
+            )
+            if not allowed:
+                return int(HTTPStatus.CONFLICT), {"error": "deployment job active"}
+        else:
+            operation()
+        status = int(result.get("status", HTTPStatus.CONFLICT))
+        if status >= 400:
+            if status == HTTPStatus.BAD_GATEWAY:
+                self.store.record_audit(operator, "service_teardown", target=service, tag=tag,
+                                        result="failed", detail=result["error"])
+            return status, {"error": result.get("error", "teardown cancelled")}
+        cname = result["container"]
         return int(HTTPStatus.OK), {"ok": True, "service": service, "tag": tag, "container": cname}
 
     def teardown_lane(

@@ -90,6 +90,7 @@ class FrontendServiceConfig:
     repo_url: str
     builder: str = "pnpm_dist"
     inject_overlay: bool = True
+    frontend_versions_root: str = ""
 
 
 @dataclass(frozen=True)
@@ -347,6 +348,7 @@ def validate_config_dict(raw: dict[str, Any]) -> LaneBoxConfig:
             repo_url=str(fd.get("repo_url") or "").strip(),
             builder=str(fd.get("builder") or "pnpm_dist").strip(),
             inject_overlay=bool(fd.get("inject_overlay", True)),
+            frontend_versions_root=str(fd.get("frontend_versions_root") or "").strip(),
         )
 
     adapters_raw = _as_dict(raw.get("adapters"), "adapters")

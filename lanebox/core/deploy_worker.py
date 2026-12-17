@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import threading
 from typing import Any, Callable
 
 from ..config import LaneBoxConfig, default_xmx_for_service
@@ -19,6 +20,7 @@ from ..plugins.registry import PluginRegistry
 from ..store.instances_repo import InstancesRepo
 from ..store.sqlite_store import SQLiteStore, now_iso
 from .git_inspector import count_commits_behind, detect_sql_changes, normalize_tag
+from .frontend_paths import frontend_version_path
 from .runtime_driver import DockerRuntimeDriver
 from .scheduler import NodeScheduler
 
@@ -67,6 +69,8 @@ class DeployWorker:
         self.nacos = nacos
         self._cmd_runner = cmd_runner
         self.health_timeout = int(health_timeout)
+        self._deploy_locks_guard = threading.Lock()
+        self._deploy_locks: dict[tuple[str, str, str], tuple[threading.Lock, int]] = {}
 
     def _log_job(self, job_id: str, message: str) -> None:
         if self.job_logs_dir is None:
@@ -154,6 +158,32 @@ class DeployWorker:
         raise RuntimeError(f"no free host port on node {node_id} in 18100..19999")
 
     def execute(self, job: dict[str, Any]) -> dict[str, Any]:
+        """Serialize deployments that share a service/tag worktree and output directory."""
+        kind = str(job.get("kind") or "backend")
+        service = str(job.get("service") or "")
+        raw_tag = str(job.get("tag") or job.get("branch") or "")
+        try:
+            tag = normalize_tag(raw_tag)
+        except ValueError:
+            tag = raw_tag
+        key = (kind, service, tag)
+        with self._deploy_locks_guard:
+            entry = self._deploy_locks.get(key)
+            deploy_lock, users = entry if entry is not None else (threading.Lock(), 0)
+            self._deploy_locks[key] = (deploy_lock, users + 1)
+        deploy_lock.acquire()
+        try:
+            return self._execute_locked(job)
+        finally:
+            deploy_lock.release()
+            with self._deploy_locks_guard:
+                current_lock, users = self._deploy_locks[key]
+                if users == 1:
+                    self._deploy_locks.pop(key, None)
+                else:
+                    self._deploy_locks[key] = (current_lock, users - 1)
+
+    def _execute_locked(self, job: dict[str, Any]) -> dict[str, Any]:
         """Run one queued deploy job synchronously inside a worker thread."""
         if self.plugin_registry is not None and self.plugin_registry.deploy_executor is not None:
             return self.plugin_registry.deploy_executor(job, self)
@@ -231,13 +261,26 @@ class DeployWorker:
                     "stage": "building",
                     "failure_summary": str(bres.get("output_tail") or bres.get("stderr_tail") or "frontend build failed")[-400:],
                 }
+            head_after_build = self._run_git(["rev-parse", "--verify", "HEAD^{commit}"], cwd=wt_dir, timeout=10)
+            if head_after_build.returncode != 0 or head_after_build.stdout.strip().lower() != deployed_commit_sha:
+                return {"ok": False, "stage": "building", "failure_summary": "frontend worktree changed during build"}
+
             src_dist = Path(str(bres["artifact_path"] or (wt_dir / "dist")))
-            dest_dist = (self.workspace_root / "frontends" / tag).resolve()
-            if dest_dist.exists():
-                shutil.rmtree(dest_dist, ignore_errors=True)
-            dest_dist.parent.mkdir(parents=True, exist_ok=True)
-            if src_dist.is_dir():
+            try:
+                dest_dist = frontend_version_path(self.workspace_root, fe_cfg, tag)
+                dest_dist.parent.mkdir(parents=True, exist_ok=True)
+                if dest_dist.is_symlink():
+                    return {"ok": False, "stage": "building", "failure_summary": "frontend output path is a symlink"}
+                dest_dist.resolve().relative_to(dest_dist.parent.resolve())
+                if dest_dist.exists():
+                    if not dest_dist.is_dir():
+                        return {"ok": False, "stage": "building", "failure_summary": "frontend output path is not a directory"}
+                    shutil.rmtree(dest_dist)
+                if not src_dist.is_dir():
+                    return {"ok": False, "stage": "building", "failure_summary": "frontend build output directory is missing"}
                 shutil.copytree(src_dist, dest_dist)
+            except (OSError, ValueError) as exc:
+                return {"ok": False, "stage": "building", "failure_summary": f"frontend output update failed: {type(exc).__name__}"}
 
             def _save_fe(doc: dict[str, Any]) -> None:
                 doc.setdefault("frontend", {})[tag] = {
@@ -246,6 +289,7 @@ class DeployWorker:
                     "branch": branch,
                     "commit": commit_sha,
                     "deployed_commit_sha": deployed_commit_sha,
+                    "deployment_id": job_id,
                     "operator": operator,
                     "dist_path": str(dest_dist),
                     "worktree_dir": str(wt_dir),

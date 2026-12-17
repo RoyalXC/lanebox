@@ -606,7 +606,7 @@ services:
         self.assertNotIn("orders:feat", missing_sha["reaped"])
         self.assertNotIn("merged_detected_at", ctx.instances.read()["backend"]["orders:feat"])
 
-        # A positive authoritative SSH result starts a fresh grace, then reaps after expiry.
+        # Zero configured grace reaps on the first authoritative positive result.
         def clear_positive_confirmation(doc: dict) -> None:
             meta = doc["backend"]["orders:feat"]
             meta["deployed_commit_sha"] = feature_sha
@@ -616,14 +616,12 @@ services:
         subprocess.run(["git", "-C", str(bare), "update-ref", "refs/heads/master", merged_sha], check=True, capture_output=True)
         with patch("lanebox.plugins.vcs.merge_detectors.subprocess.run", side_effect=map_remote):
             first = monitor.run_once(auto_reap=True, now=now + timedelta(minutes=3))
-            self.assertNotIn("orders:feat", first["reaped"])
-            expired = monitor.run_once(auto_reap=True, now=now + timedelta(minutes=34))
-        self.assertIn("orders:feat", expired["reaped"])
+        self.assertIn("orders:feat", first["reaped"])
 
     def test_git_ssh_merge_confirmation_grace_is_deployment_scoped_and_dry_run(self) -> None:
         now = datetime(2026, 12, 14, 12, 0, 0, tzinfo=timezone.utc)
         cfg = validate_config_dict({"project": {"base_domain": "v4.example.test"},
-                                    "cluster": {"auto_teardown_merged": True, "merged_grace_minutes": 0},
+                                    "cluster": {"auto_teardown_merged": True, "merged_grace_minutes": 30},
                                     "services": {"backend": {"orders": {"repo_url": "ssh://git@host.example.test/team/orders.git"}}}})
         ctx = build_context(REPO_ROOT / "lanebox.example.yaml", self.root / "ssh-grace-data")
         initial_sha = "a" * 40
@@ -662,17 +660,30 @@ services:
     def test_git_ssh_frontend_reaping_is_scoped_graced_and_skips_active_deploys(self) -> None:
         now = datetime(2026, 12, 14, 12, 0, 0, tzinfo=timezone.utc)
         cfg = validate_config_dict({"project": {"base_domain": "v4.example.test"},
-                                    "cluster": {"auto_teardown_merged": True},
-                                    "services": {"frontend": {"web-console": {"repo_url": "ssh://git@host/team/web.git"}}}})
+                                    "cluster": {"auto_teardown_merged": True, "merged_grace_minutes": 30},
+                                    "services": {"frontend": {"web-console": {
+                                        "repo_url": "ssh://git@host/team/web.git",
+                                        "frontend_versions_root": str(self.root / "srv" / "front" / "versions"),
+                                    }}}})
         ctx = build_context(REPO_ROOT / "lanebox.example.yaml", self.root / "frontend-ssh-reap")
-        sha = "a" * 40
-        dist = self.root / "frontends" / "feat"
+        worktree = self.root / "frontend-worktree"
+        subprocess.run(["git", "init", str(worktree)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(worktree), "config", "user.email", "test@example.test"], check=True)
+        subprocess.run(["git", "-C", str(worktree), "config", "user.name", "Test"], check=True)
+        (worktree / "src.txt").write_text("build", encoding="utf-8")
+        subprocess.run(["git", "-C", str(worktree), "add", "src.txt"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(worktree), "commit", "-m", "frontend build"], check=True, capture_output=True)
+        sha = subprocess.check_output(["git", "-C", str(worktree), "rev-parse", "HEAD"], text=True).strip()
+        dist = self.root / "srv" / "front" / "versions" / "feat"
         dist.mkdir(parents=True)
         (dist / "index.html").write_text("app", encoding="utf-8")
+        baseline_dist = self.root / "srv" / "front" / "versions" / "baseline"
+        baseline_dist.mkdir(parents=True)
+        (baseline_dist / "index.html").write_text("baseline", encoding="utf-8")
         ctx.instances.update(lambda d: d["frontend"].update({
             "feat": {"service": "web-console", "tag": "feat", "branch": "feat/x", "commit": sha[:7],
                      "deployed_commit_sha": sha, "deployed_at": "2026-12-14T11:00:00+00:00",
-                     "worktree_dir": str(self.root), "dist_path": str(dist), "expires_at": "2099-01-01T00:00:00+00:00"},
+                     "worktree_dir": str(worktree), "dist_path": str(dist), "expires_at": "2099-01-01T00:00:00+00:00"},
             "baseline": {"service": "web-console", "tag": "baseline", "deployed_commit_sha": sha,
                          "deployed_at": "2026-12-14T11:00:00+00:00", "dist_path": str(dist)},
             "other": {"service": "admin-ui", "tag": "other", "branch": "feat/y", "deployed_commit_sha": sha,
@@ -702,15 +713,94 @@ services:
         self.assertNotIn("frontend:web-console:feat", blocked["reaped"])
         self.assertIn("feat", ctx.instances.read()["frontend"])
         ctx.store.upsert_job("frontend-in-flight", kind="frontend", service="web-console", tag="feat", status="succeeded")
-        reaped = monitor.run_once(now=now + timedelta(minutes=32))
+        # A stale deployed SHA that conflicts with the worktree cannot inherit the old marker.
+        ctx.instances.update(lambda d: d["frontend"]["feat"].update(deployed_commit_sha="b" * 40))
+        conflict = monitor.run_once(now=now + timedelta(minutes=32))
+        self.assertNotIn("frontend:web-console:feat", conflict["reaped"])
+        self.assertIn("feat", ctx.instances.read()["frontend"])
+        self.assertNotIn("merged_detected_at", ctx.instances.read()["frontend"]["feat"])
+        ctx.instances.update(lambda d: d["frontend"]["feat"].update(deployed_commit_sha=sha))
+        monitor.run_once(now=now + timedelta(minutes=33))  # matching identity starts a fresh grace period
+        shared = monitor.run_once(now=now + timedelta(minutes=64))
+        self.assertNotIn("frontend:web-console:feat", shared["reaped"])
+        self.assertIn("feat", ctx.instances.read()["frontend"])
+        self.assertTrue(dist.exists())
+        self.assertEqual(ctx.store.list_audit(limit=1)[0]["result"], "failed")
+        ctx.instances.update(lambda d: d["frontend"]["baseline"].update(dist_path=str(baseline_dist)))
+        reaped = monitor.run_once(now=now + timedelta(minutes=65))
         self.assertIn("frontend:web-console:feat", reaped["reaped"])
         current = ctx.instances.read()["frontend"]
         self.assertNotIn("feat", current)
         self.assertIn("baseline", current)
         self.assertIn("other", current)
         self.assertIn("web-console:feat", ctx.instances.read()["backend"])
-        self.assertTrue(dist.exists())  # baseline still references the shared output directory.
+        self.assertFalse(dist.exists())
+        self.assertTrue(baseline_dist.exists())
         self.assertEqual(ctx.store.list_audit(limit=10)[0]["operator"], "system-merge-reaper")
+
+    def test_git_ssh_frontend_cleanup_failure_keeps_registration_and_records_failed_audit(self) -> None:
+        now = datetime(2026, 12, 14, 12, 0, 0, tzinfo=timezone.utc)
+        worktree = self.root / "cleanup-failure-worktree"
+        subprocess.run(["git", "init", str(worktree)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(worktree), "config", "user.email", "test@example.test"], check=True)
+        subprocess.run(["git", "-C", str(worktree), "config", "user.name", "Test"], check=True)
+        (worktree / "src.txt").write_text("build", encoding="utf-8")
+        subprocess.run(["git", "-C", str(worktree), "add", "src.txt"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(worktree), "commit", "-m", "frontend build"], check=True, capture_output=True)
+        sha = subprocess.check_output(["git", "-C", str(worktree), "rev-parse", "HEAD"], text=True).strip()
+        cfg = validate_config_dict({"project": {"base_domain": "v4.example.test"},
+                                    "cluster": {"auto_teardown_merged": True},
+                                    "services": {"frontend": {"web-console": {
+                                        "repo_url": "ssh://git@host/team/web.git",
+                                        "frontend_versions_root": str(self.root / "custom-versions"),
+                                    }}}})
+        ctx = build_context(REPO_ROOT / "lanebox.example.yaml", self.root / "cleanup-failure-data")
+        dist = self.root / "custom-versions" / "feat"
+        dist.mkdir(parents=True)
+        ctx.instances.update(lambda d: d["frontend"].__setitem__("feat", {
+            "service": "web-console", "tag": "feat", "branch": "feat/x", "deployed_commit_sha": sha,
+            "deployed_at": "2026-12-14T11:00:00+00:00", "merged_detected_at": "2026-12-14T11:00:00+00:00",
+            "merged_detected_deployment_id": f"web-console:feat:{sha}:2026-12-14T11:00:00+00:00",
+            "worktree_dir": str(worktree), "dist_path": str(dist),
+            "expires_at": "2026-12-14T11:30:00+00:00",
+        }))
+
+        class _Merged(GitSSHMergeDetector):
+            def __init__(self):
+                super().__init__({"web-console": "ssh://git@host/team/web.git"})
+
+            def is_merged(self, **_kwargs):
+                return {"merged": True, "source": "git_ssh"}
+
+        runtime = DockerRuntimeDriver(cfg, ctx.instances, ctx.store,
+                                      runner=lambda *_a, **_kw: SimpleNamespace(returncode=0, stdout="", stderr=""))
+        monitor = LaneMonitor(cfg, ctx.store, ctx.instances, runtime, NodeScheduler(cfg),
+                              merge_detectors=[_Merged()], work_dir=self.root)
+        outside = self.root / "outside-static"
+        outside.mkdir()
+        (outside / "index.html").write_text("protected", encoding="utf-8")
+        ctx.instances.update(lambda d: d["frontend"]["feat"].update(dist_path=str(outside)))
+        mismatch = monitor.run_once(now=now + timedelta(minutes=31))
+        self.assertNotIn("frontend:web-console:feat", mismatch["reaped"])
+        self.assertIn("feat", ctx.instances.read()["frontend"])
+        self.assertTrue((outside / "index.html").exists())
+        ctx.instances.update(lambda d: d["frontend"]["feat"].update(dist_path=str(dist)))
+        moved = self.root / "custom-versions" / "feat-original"
+        dist.rename(moved)
+        dist.symlink_to(outside, target_is_directory=True)
+        symlink_result = monitor.run_once(now=now + timedelta(minutes=32))
+        self.assertNotIn("frontend:web-console:feat", symlink_result["reaped"])
+        self.assertTrue((outside / "index.html").exists())
+        dist.unlink()
+        moved.rename(dist)
+        with patch("lanebox.core.monitor.shutil.rmtree", side_effect=PermissionError("denied")):
+            failed = monitor.run_once(now=now + timedelta(minutes=33))
+        self.assertNotIn("frontend:web-console:feat", failed["reaped"])
+        self.assertIn("feat", ctx.instances.read()["frontend"])
+        self.assertTrue(dist.is_dir())
+        audit = ctx.store.list_audit(limit=1)[0]
+        self.assertEqual(audit["operator"], "system-merge-reaper")
+        self.assertEqual(audit["result"], "failed")
 
     def test_artifact_gc_nacos_soak_and_runtime_hooks(self) -> None:
         # 1. prune_artifacts protects active paths

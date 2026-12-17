@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 import logging
 from pathlib import Path
 import shutil
+import subprocess
 import threading
 from typing import Any
 
@@ -15,6 +16,7 @@ from ..plugins.vcs import GitLocalMergeDetector, GitSSHMergeDetector
 from ..store.instances_repo import InstancesRepo
 from ..store.sqlite_store import SQLiteStore
 from .artifact_gc import prune_artifacts
+from .frontend_paths import FRONTEND_TAG_RE, frontend_version_path
 from .lane_lifecycle import _parse_iso
 from .runtime_driver import DockerRuntimeDriver
 from .scheduler import NodeScheduler
@@ -143,8 +145,6 @@ class LaneMonitor:
 
                 if merged_res.get("merged"):
                     grace_min = int(self.cfg.cluster.merged_grace_minutes or 0)
-                    if merged_res.get("source") == "git_ssh":
-                        grace_min = max(30, grace_min)
                     deployment_id = f"{csha}:{meta.get('deployed_at') or ''}"
                     should_reap_now = True
                     if grace_min > 0:
@@ -192,6 +192,7 @@ class LaneMonitor:
                             tag,
                             operator="system-merge-reaper",
                             work_dir=self.work_dir,
+                            expected_metadata=meta,
                         )
                         if sc < 400:
                             reaped.append(key)
@@ -286,6 +287,7 @@ class LaneMonitor:
                 )
 
         # 2. Frontend TTL check
+        frontend_merge_handled: set[str] = set()
         ssh_detectors = [det for det in self.merge_detectors if isinstance(det, GitSSHMergeDetector)]
         if self.cfg.cluster.auto_teardown_merged and auto_reap and ssh_detectors:
             # Frontend state is keyed by lane tag, so include service in every confirmation
@@ -296,8 +298,30 @@ class LaneMonitor:
                 service = str(meta.get("service") or "").strip()
                 sha = str(meta.get("deployed_commit_sha") or "").strip().lower()
                 deployed_at = str(meta.get("deployed_at") or "")
-                deployment_id = f"{service}:{tag}:{sha}:{deployed_at}"
-                if not service or not sha or len(sha) != 40:
+                deployment_id = f"{service}:{tag}:{sha}:{meta.get('deployment_id') or deployed_at}"
+                if not service or not FRONTEND_TAG_RE.fullmatch(tag) or not sha or len(sha) != 40:
+                    continue
+
+                # Metadata is not a path trust boundary. A deployment must still point at
+                # the full SHA currently checked out in its deployment worktree.
+                worktree = str(meta.get("worktree_dir") or "").strip()
+                try:
+                    head = subprocess.run(
+                        ["git", "-C", worktree, "rev-parse", "--verify", "HEAD^{commit}"],
+                        capture_output=True, text=True, timeout=10, check=False,
+                    ) if worktree else None
+                except (OSError, subprocess.TimeoutExpired):
+                    head = None
+                if head is None or head.returncode != 0 or head.stdout.strip().lower() != sha:
+                    if meta.get("merged_detected_deployment_id"):
+                        def clear_conflicted_frontend(doc: dict[str, Any], t: str = tag, did: str = deployment_id) -> None:
+                            current = (doc.get("frontend") or {}).get(t)
+                            current_id = (f"{current.get('service', '')}:{t}:{current.get('deployed_commit_sha', '')}:"
+                                          f"{current.get('deployment_id') or current.get('deployed_at', '')}") if isinstance(current, dict) else ""
+                            if current_id == did:
+                                current.pop("merged_detected_at", None)
+                                current.pop("merged_detected_deployment_id", None)
+                        self.instances.update(clear_conflicted_frontend)
                     continue
                 merged_res: dict[str, Any] = {}
                 for detector in ssh_detectors:
@@ -316,12 +340,17 @@ class LaneMonitor:
                     if meta.get("merged_detected_deployment_id"):
                         def clear_frontend(doc: dict[str, Any], t: str = tag, did: str = deployment_id) -> None:
                             current = (doc.get("frontend") or {}).get(t)
-                            if isinstance(current, dict) and f"{current.get('service', '')}:{t}:{current.get('deployed_commit_sha', '')}:{current.get('deployed_at', '')}" == did:
+                            current_id = (f"{current.get('service', '')}:{t}:{current.get('deployed_commit_sha', '')}:"
+                                          f"{current.get('deployment_id') or current.get('deployed_at', '')}") if isinstance(current, dict) else ""
+                            if current_id == did:
                                 current.pop("merged_detected_at", None)
                                 current.pop("merged_detected_deployment_id", None)
                         self.instances.update(clear_frontend)
                     continue
 
+                # Do not let stale TTL snapshot cleanup bypass merge cleanup's job,
+                # identity or output guards (or re-delete a newly deployed frontend).
+                frontend_merge_handled.add(tag)
                 stored_id = str(meta.get("merged_detected_deployment_id") or "")
                 detected_at = _parse_iso(str(meta.get("merged_detected_at") or "")) if stored_id == deployment_id else None
                 if detected_at is None:
@@ -329,53 +358,96 @@ class LaneMonitor:
                     detected_iso = cur_now.isoformat(timespec="seconds")
                     def mark_frontend(doc: dict[str, Any], t: str = tag, did: str = deployment_id, ts: str = detected_iso) -> None:
                         current = (doc.get("frontend") or {}).get(t)
-                        if isinstance(current, dict) and f"{current.get('service', '')}:{t}:{current.get('deployed_commit_sha', '')}:{current.get('deployed_at', '')}" == did:
+                        current_id = (f"{current.get('service', '')}:{t}:{current.get('deployed_commit_sha', '')}:"
+                                      f"{current.get('deployment_id') or current.get('deployed_at', '')}") if isinstance(current, dict) else ""
+                        if current_id == did:
                             current["merged_detected_at"] = ts
                             current["merged_detected_deployment_id"] = did
                     self.instances.update(mark_frontend)
+                grace_minutes = max(0, int(self.cfg.cluster.merged_grace_minutes or 0))
+                if self.merge_dry_run or (grace_minutes > 0 and cur_now - detected_at < timedelta(minutes=grace_minutes)):
                     continue
-                grace_minutes = max(30, int(self.cfg.cluster.merged_grace_minutes or 0))
-                if cur_now - detected_at < timedelta(minutes=grace_minutes) or self.merge_dry_run:
-                    continue
-                if any(job.get("kind") == "frontend" and job.get("service") == service and job.get("tag") == tag
-                       and job.get("status") in ("queued", "running") for job in self.store.list_jobs(limit=2000)):
-                    continue
-
-                # Revalidate and remove the registration atomically against concurrent instance updates.
+                # Validate the configured root and remove output before unregistering. If
+                # deletion fails, keep the registration and record a failed audit result.
                 removed: dict[str, Any] = {}
+                failure: list[str] = []
                 def remove_frontend(doc: dict[str, Any], t: str = tag, did: str = deployment_id) -> None:
                     current = (doc.get("frontend") or {}).get(t)
-                    current_id = (f"{current.get('service', '')}:{t}:{current.get('deployed_commit_sha', '')}:{current.get('deployed_at', '')}"
-                                  if isinstance(current, dict) else "")
-                    active_deploy = any(
-                        job.get("kind") == "frontend" and job.get("service") == service and job.get("tag") == t
-                        and job.get("status") in ("queued", "running")
-                        for job in self.store.list_jobs(limit=2000)
-                    )
-                    if current_id == did and current.get("merged_detected_deployment_id") == did and not active_deploy:
-                        removed.update(current)
-                        (doc.get("frontend") or {}).pop(t, None)
-                self.instances.update(remove_frontend)
-                if not removed:
-                    continue
-                dist = Path(str(removed.get("dist_path") or "")).resolve()
-                root = ((self.work_dir or Path.cwd()).resolve() / "frontends").resolve()
+                    current_id = (f"{current.get('service', '')}:{t}:{current.get('deployed_commit_sha', '')}:"
+                                  f"{current.get('deployment_id') or current.get('deployed_at', '')}") if isinstance(current, dict) else ""
+                    if current_id != did or current.get("merged_detected_deployment_id") != did:
+                        return
+                    try:
+                        latest_head = subprocess.run(
+                            ["git", "-C", str(current.get("worktree_dir") or ""), "rev-parse", "--verify", "HEAD^{commit}"],
+                            capture_output=True, text=True, timeout=10, check=False,
+                        )
+                    except (OSError, subprocess.TimeoutExpired):
+                        return
+                    if latest_head.returncode != 0 or latest_head.stdout.strip().lower() != sha:
+                        return
+                    service_cfg = self.cfg.frontend_services.get(service)
+                    if service_cfg is None:
+                        failure.append("frontend_service_not_configured")
+                        return
+                    try:
+                        target = frontend_version_path(self.work_dir or Path.cwd(), service_cfg, t)
+                        root = target.parent.resolve()
+                        if target.is_symlink():
+                            raise ValueError("frontend_output_is_symlink")
+                        resolved_target = target.resolve(strict=False)
+                        try:
+                            resolved_target.relative_to(root)
+                        except ValueError as exc:
+                            raise ValueError("frontend_output_outside_configured_root") from exc
+                        try:
+                            recorded_dist = Path(str(current.get("dist_path") or "")).resolve(strict=False)
+                        except ValueError as exc:
+                            raise ValueError("frontend_output_path_invalid") from exc
+                        if not current.get("dist_path") or recorded_dist != resolved_target:
+                            raise ValueError("frontend_output_path_mismatch")
+                        shared = any(
+                            key != t and isinstance(other, dict) and other.get("dist_path")
+                            and Path(str(other.get("dist_path"))).resolve(strict=False) == resolved_target
+                            for key, other in (doc.get("frontend") or {}).items()
+                        )
+                        if shared:
+                            raise ValueError("frontend_output_is_shared")
+                        if target.exists():
+                            if not target.is_dir():
+                                raise ValueError("frontend_output_not_directory")
+                            shutil.rmtree(target)
+                    except (OSError, ValueError, RuntimeError) as exc:
+                        failure.append(str(exc) if isinstance(exc, ValueError) else f"frontend_output_cleanup_failed:{type(exc).__name__}")
+                        return
+                    removed.update(current)
+                    (doc.get("frontend") or {}).pop(t, None)
                 try:
-                    dist.relative_to(root)
-                    still_shared = any(
-                        isinstance(other, dict) and str(Path(str(other.get("dist_path") or "")).resolve()) == str(dist)
-                        for other in (self.instances.read().get("frontend") or {}).values()
+                    active_job_absent, _ = self.store.run_if_no_active_job(
+                        kind="frontend", service=service, tag=tag,
+                        operation=lambda: self.instances.update(remove_frontend),
                     )
-                    if dist != root and not still_shared and dist.is_dir():
-                        shutil.rmtree(dist)
-                except (ValueError, OSError):
-                    pass
+                except Exception as exc:
+                    removed.clear()
+                    failure.append(f"frontend_reap_state_update_failed:{type(exc).__name__}")
+                    active_job_absent = True
+                if not active_job_absent:
+                    continue
+                if not removed:
+                    if failure:
+                        reason = failure[0][:300]
+                        logger.error("frontend merge cleanup failed service=%s tag=%s reason=%s", service, tag, reason)
+                        self.store.record_audit("system-merge-reaper", "frontend_merge_teardown", target=service,
+                                                tag=tag, result="failed", detail=f"commit={sha} reason={reason}")
+                    continue
                 self.store.record_audit("system-merge-reaper", "frontend_merge_teardown", target=service, tag=tag,
                                         detail=f"commit={sha}")
                 reaped.append(f"frontend:{service}:{tag}")
 
         for tag, fmeta in list(frontend.items()):
             if not isinstance(fmeta, dict) or not tag or tag == "baseline":
+                continue
+            if tag in frontend_merge_handled:
                 continue
             exp_str = str(fmeta.get("expires_at") or "").strip()
             exp_dt = _parse_iso(exp_str)
