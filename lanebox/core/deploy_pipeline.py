@@ -45,6 +45,7 @@ class DeployPipeline:
         force_clean: bool = False,
         force_mem: bool = False,
         allow_main: bool = False,
+        allow_baseline: bool = False,
         run_async: bool = True,
         options: dict[str, Any] | None = None,
     ) -> tuple[int, dict[str, Any]]:
@@ -62,7 +63,7 @@ class DeployPipeline:
             clean_tag = normalize_tag(tag or branch)
         except ValueError as exc:
             return int(HTTPStatus.BAD_REQUEST), {"error": str(exc)}
-        if clean_tag == "baseline":
+        if clean_tag == "baseline" and not (allow_baseline and kind == "frontend"):
             return int(HTTPStatus.BAD_REQUEST), {"error": "tag 'baseline' is protected"}
 
         eff_xmx = (jvm_xmx or "").strip() or (default_xmx_for_service(self.cfg, service) if kind == "backend" else "")
@@ -117,6 +118,7 @@ class DeployPipeline:
                 force_clean=force_clean,
                 force_mem=force_mem,
                 allow_main=allow_main,
+                allow_baseline=allow_baseline and kind == "frontend",
                 options=dict(options) if isinstance(options, dict) else {},
             )
             if run_async:

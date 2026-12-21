@@ -19,9 +19,9 @@ def frontend_versions_root(workspace_root: Path, service_config: Any) -> Path:
     return root.resolve()
 
 
-def frontend_version_path(workspace_root: Path, service_config: Any, tag: str) -> Path:
+def frontend_version_path(workspace_root: Path, service_config: Any, tag: str, *, allow_baseline: bool = False) -> Path:
     """Return a direct, normalized tag child of the trusted configured root."""
     clean_tag = str(tag or "")
-    if not FRONTEND_TAG_RE.fullmatch(clean_tag) or clean_tag == "baseline":
+    if not FRONTEND_TAG_RE.fullmatch(clean_tag) or (clean_tag == "baseline" and not allow_baseline):
         raise ValueError("invalid or protected frontend tag")
     return frontend_versions_root(workspace_root, service_config) / clean_tag
