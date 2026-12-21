@@ -24,6 +24,7 @@ from lanebox.app import build_context
 from lanebox.config import load_config
 from lanebox.core.deploy_pipeline import DeployPipeline
 from lanebox.core.deploy_worker import DeployWorker
+from lanebox.core import deploy_worker as deploy_worker_module
 from lanebox.core.monitor import LaneMonitor
 from lanebox.core.runtime_driver import DockerRuntimeDriver
 from lanebox.core.scheduler import NodeScheduler
@@ -233,6 +234,39 @@ class M5ProductionLoopTests(unittest.TestCase):
         self.assertEqual(r_baseline["job"]["status"], "succeeded")
         baseline_dist = self.root / "nginx" / "front" / "versions" / "baseline"
         self.assertEqual((baseline_dist / "index.html").read_text(encoding="utf-8"), "<html>ok</html>")
+        real_copytree = deploy_worker_module.shutil.copytree
+        def _partial_publish(source, target, *args, **kwargs):
+            Path(target).mkdir(parents=True)
+            (Path(target) / "partial").write_text("partial", encoding="utf-8")
+            raise OSError("injected publish failure")
+        with patch.object(deploy_worker_module.shutil, "copytree", side_effect=_partial_publish):
+            _, publish_failed = pipe.submit(
+                kind="frontend", service="web-console", branch="feat/sql-billing",
+                tag="baseline", operator="internal-plugin", allow_baseline=True, run_async=False,
+            )
+        self.assertEqual(publish_failed["job"]["status"], "failed")
+        self.assertEqual((baseline_dist / "index.html").read_text(encoding="utf-8"), "<html>ok</html>")
+        self.assertFalse(list(baseline_dist.parent.glob(".baseline.*.stage")))
+        old_baseline_meta = ctx.instances.read()["frontend"]["baseline"]
+        update_instances = ctx.instances.update
+        def _fail_baseline_metadata(mutator):
+            if ctx.instances.read()["frontend"].get("baseline", {}).get("deployment_id") == old_baseline_meta["deployment_id"]:
+                raise OSError("injected metadata write failure")
+            return update_instances(mutator)
+        ctx.instances.update = _fail_baseline_metadata
+        _, failed_baseline = pipe.submit(
+            kind="frontend", service="web-console", branch="feat/sql-billing",
+            tag="baseline", operator="internal-plugin", allow_baseline=True, run_async=False,
+        )
+        self.assertEqual(failed_baseline["job"]["status"], "failed")
+        self.assertEqual(ctx.instances.read()["frontend"]["baseline"], old_baseline_meta)
+        self.assertEqual((baseline_dist / "index.html").read_text(encoding="utf-8"), "<html>ok</html>")
+        ctx.instances.update = update_instances
+        _, retried_baseline = pipe.submit(
+            kind="frontend", service="web-console", branch="feat/sql-billing",
+            tag="baseline", operator="internal-plugin", allow_baseline=True, run_async=False,
+        )
+        self.assertEqual(retried_baseline["job"]["status"], "succeeded")
 
         # Re-deploying the same service/tag must replace the built identity and clear old merge markers.
         first_deployment_sha = fe_meta["deployed_commit_sha"]
