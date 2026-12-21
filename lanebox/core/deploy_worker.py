@@ -197,6 +197,7 @@ class DeployWorker:
         force_clean = bool(job.get("force_clean", False))
         force_mem = bool(job.get("force_mem", False))
         allow_main = bool(job.get("allow_main", False))
+        allow_baseline = bool(job.get("allow_baseline", False)) and kind == "frontend"
 
         ok_branch, err_branch = validate_branch_name(branch, allow_main=allow_main)
         if not ok_branch:
@@ -206,7 +207,7 @@ class DeployWorker:
             tag = normalize_tag(raw_tag or branch)
         except ValueError as exc:
             return {"ok": False, "stage": "git_sync", "failure_summary": str(exc)}
-        if tag == "baseline":
+        if tag == "baseline" and not allow_baseline:
             return {"ok": False, "stage": "git_sync", "failure_summary": "tag 'baseline' is protected"}
 
         if kind == "backend":
@@ -267,7 +268,7 @@ class DeployWorker:
 
             src_dist = Path(str(bres["artifact_path"] or (wt_dir / "dist")))
             try:
-                dest_dist = frontend_version_path(self.workspace_root, fe_cfg, tag)
+                dest_dist = frontend_version_path(self.workspace_root, fe_cfg, tag, allow_baseline=allow_baseline)
                 dest_dist.parent.mkdir(parents=True, exist_ok=True)
                 if dest_dist.is_symlink():
                     return {"ok": False, "stage": "building", "failure_summary": "frontend output path is a symlink"}

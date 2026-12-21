@@ -214,6 +214,26 @@ class M5ProductionLoopTests(unittest.TestCase):
         self.assertEqual(Path(fe_meta["dist_path"]), expected_dist.resolve())
         self.assertTrue((expected_dist / "index.html").is_file())
 
+        # Baseline deployment requires an explicit trusted internal opt-in.
+        c_baseline_denied, _ = pipe.submit(
+            kind="frontend", service="web-console", branch="feat/sql-billing",
+            tag="baseline", operator="alice", run_async=False,
+        )
+        self.assertEqual(c_baseline_denied, 400)
+        c_backend_baseline, _ = pipe.submit(
+            kind="backend", service="order-service", branch="feat/sql-billing",
+            tag="baseline", operator="alice", allow_baseline=True, run_async=False,
+        )
+        self.assertEqual(c_backend_baseline, 400)
+        c_baseline, r_baseline = pipe.submit(
+            kind="frontend", service="web-console", branch="feat/sql-billing",
+            tag="baseline", operator="internal-plugin", allow_baseline=True, run_async=False,
+        )
+        self.assertEqual(c_baseline, 202)
+        self.assertEqual(r_baseline["job"]["status"], "succeeded")
+        baseline_dist = self.root / "nginx" / "front" / "versions" / "baseline"
+        self.assertEqual((baseline_dist / "index.html").read_text(encoding="utf-8"), "<html>ok</html>")
+
         # Re-deploying the same service/tag must replace the built identity and clear old merge markers.
         first_deployment_sha = fe_meta["deployed_commit_sha"]
         ctx.instances.update(lambda d: d["frontend"]["feat-sql-billing"].update(
@@ -277,7 +297,7 @@ class M5ProductionLoopTests(unittest.TestCase):
         self.assertTrue(r_td["removed_frontend"])
         self.assertIsNone(ctx.store.get_xxl_executor("order-service", "feat-sql-billing"))
         self.assertEqual(ctx.instances.read()["backend"], {})
-        self.assertEqual(ctx.instances.read()["frontend"], {})
+        self.assertEqual(set(ctx.instances.read()["frontend"]), {"baseline"})
 
     def test_monitor_health_sync_ttl_warning_and_reaper(self) -> None:
         cfg = load_config(REPO_ROOT / "lanebox.example.yaml")
