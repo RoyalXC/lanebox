@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import re
 from typing import Any
 
 
@@ -183,9 +184,51 @@ def _parse_scalar(raw: str, lineno: int) -> Any:
     return val
 
 
+_BLOCK_HEADER_RE = re.compile(r"^(.*?(?::\s+|-\s+))([|>])([+-]?)$")
+
+
+def _quote_block(value: str) -> str:
+    escaped = (
+        value.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\t", "\\t")
+    )
+    return f'"{escaped}"'
+
+
+def _fold_block(lines: list[str]) -> str:
+    out: list[str] = []
+    pending_newlines = 0
+    for line in lines:
+        if not line:
+            pending_newlines += 1
+            continue
+        if out:
+            out.append("\n" * pending_newlines if pending_newlines else " ")
+        out.append(line)
+        pending_newlines = 0
+    return "".join(out)
+
+
+def _render_block(style: str, chomp: str, lines: list[str]) -> str:
+    text = "\n".join(lines) if style == "|" else _fold_block(lines)
+    if chomp == "-":
+        return text.rstrip("\n")
+    if chomp == "+":
+        return text + "\n"
+    return text.rstrip("\n") + "\n" if text.strip() else ""
+
+
 def _tokenize(text: str) -> list[_Line]:
+    raw_lines = text.splitlines()
     tokens: list[_Line] = []
-    for lineno, raw_line in enumerate(text.splitlines(), 1):
+    idx = 0
+    while idx < len(raw_lines):
+        raw_line = raw_lines[idx]
+        lineno = idx + 1
+        idx += 1
         if "\t" in raw_line[: len(raw_line) - len(raw_line.lstrip(" \t"))]:
             raise ValueError(f"Line {lineno}: tabs are not allowed in YAML indentation")
         cleaned = _strip_comment(raw_line)
@@ -194,7 +237,23 @@ def _tokenize(text: str) -> list[_Line]:
             continue
         if stripped in ("---", "..."):
             continue
-        tokens.append(_Line(lineno=lineno, indent=len(cleaned) - len(stripped), text=stripped))
+        indent = len(cleaned) - len(stripped)
+        header = _BLOCK_HEADER_RE.match(stripped)
+        if header:
+            block_lines: list[str] = []
+            while idx < len(raw_lines):
+                nxt = raw_lines[idx]
+                if nxt.strip() and len(nxt) - len(nxt.lstrip(" ")) <= indent:
+                    break
+                block_lines.append(nxt)
+                idx += 1
+            nonblank = [ln for ln in block_lines if ln.strip()]
+            base = min((len(ln) - len(ln.lstrip(" ")) for ln in nonblank), default=indent + 2)
+            content = [ln[base:] if ln.strip() else "" for ln in block_lines]
+            value = _render_block(header.group(2), header.group(3), content)
+            tokens.append(_Line(lineno=lineno, indent=indent, text=header.group(1) + _quote_block(value)))
+            continue
+        tokens.append(_Line(lineno=lineno, indent=indent, text=stripped))
     return tokens
 
 

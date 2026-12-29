@@ -91,7 +91,32 @@ Services using [`adapters/spring-lane-starter`](../adapters/spring-lane-starter/
 1. **Dynamic Control-Plane Sync (Recommended, zero-Nacos)**: configure `lanebox.control-plane-url` (for example `http://127.0.0.1:18099` or `${LANEBOX_CONTROL_URL:}`), optional `lanebox.control-plane-token`, and `lanebox.sync-interval-ms=3000`. `LaneServiceRouter` polls `/api/v1/routes` (or loopback `/internal/routes`) and hot-swaps active `(service, tag) -> http://host:port` endpoints in memory.
 2. **Static / Config-Server Overrides**: configure `lanebox.routes.<service>.<tag>=http://...` in `application.yaml` or external configuration centers such as Nacos/Apollo.
 
-## 7. Security Boundaries & Lifecycle Hygiene
+## 7. Ephemeral PR Preview Lanes (GitHub Actions)
+
+[`.github/workflows/pr-preview-lane.yml`](../.github/workflows/pr-preview-lane.yml) is a reusable template that deploys an isolated lane for every pull request, smoke-checks it, keeps one sticky comment updated with the preview URL, and tears the lane down when the PR closes or merges.
+
+Configure it once per repository:
+
+- Repository variable `LANEBOX_URL`: control-plane base URL, for example `https://lanebox.example.test`.
+- Repository secret `LANEBOX_TOKEN`: API token with deploy and teardown permissions.
+- Optional variables: `LANEBOX_SERVICES` (comma-separated services to deploy, required for previews), `LANEBOX_SMOKE_PATH` (default `/`), `LANEBOX_SMOKE_SERVICE` (defaults to the first service), `LANEBOX_DOMAIN` (defaults to the domain reported by `/api/v1/health`), `LANEBOX_PREVIEW_SCHEME` (default `https`), `LANECTL_URL` (defaults to the latest published `lanectl.py` release asset), and `LANEBOX_DEPLOY_TIMEOUT` (default `600`).
+
+The lane tag is `pr-<number>`, so the preview URL is `https://pr-<number>.<base_domain>`. The workflow runs `plan --json`, `deploy --wait --json`, and `smoke --verify-service --json` using `cli/lanectl.py` when it is present in the checkout, otherwise it downloads the published `lanectl.py` release asset. Fork pull requests are skipped because GitHub does not expose repository secrets to them.
+
+The same file can be called as a reusable workflow:
+
+```yaml
+jobs:
+  preview:
+    uses: RoyalXC/lanebox/.github/workflows/pr-preview-lane.yml@main
+    with:
+      pr_number: ${{ github.event.pull_request.number }}
+      services: order-service,web
+    secrets:
+      LANEBOX_TOKEN: ${{ secrets.LANEBOX_TOKEN }}
+```
+
+## 8. Security Boundaries & Lifecycle Hygiene
 
 See [`SECURITY.md`](../SECURITY.md) for the full threat model. Production essentials:
 

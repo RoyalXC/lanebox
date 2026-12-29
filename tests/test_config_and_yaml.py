@@ -42,6 +42,32 @@ routing:
         with self.assertRaises(ValueError):
             parse_yaml("\tkey: val\n")
 
+    def test_yaml_lite_block_scalars(self) -> None:
+        parsed = parse_yaml(
+            """
+literal: |
+  first line
+  second line
+folded: >-
+  hello
+  world
+keep: |+
+  kept
+
+stripped: |-
+  no trailing newline
+items:
+  - |
+    alpha
+    beta
+"""
+        )
+        self.assertEqual(parsed["literal"], "first line\nsecond line\n")
+        self.assertEqual(parsed["folded"], "hello world")
+        self.assertEqual(parsed["keep"], "kept\n\n")
+        self.assertEqual(parsed["stripped"], "no trailing newline")
+        self.assertEqual(parsed["items"], ["alpha\nbeta\n"])
+
     def test_example_config_valid_and_xmx_helpers(self) -> None:
         cfg = load_config(REPO_ROOT / "lanebox.example.yaml")
         self.assertEqual(cfg.project.name, "acme-test-lanes")
