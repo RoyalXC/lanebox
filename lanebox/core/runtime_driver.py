@@ -974,8 +974,9 @@ class DockerRuntimeDriver:
             source_file = str(chosen_path)
         else:
             cmd: list[str] = ["docker", "logs"]
-            docker_tail = max(tail_n, _FILTER_SCAN_MAX_LINES) if has_filter else tail_n
-            cmd.extend(["--tail", str(docker_tail)])
+            if not docker_until:
+                docker_tail = max(tail_n, _FILTER_SCAN_MAX_LINES) if has_filter else tail_n
+                cmd.extend(["--tail", str(docker_tail)])
             if docker_since:
                 cmd.extend(["--since", docker_since])
             if docker_until:
@@ -1253,7 +1254,9 @@ class DockerRuntimeDriver:
 
             return _file_iter()
 
-        cmd: list[str] = ["docker", "logs", "-f", "--tail", str(tail_n)]
+        cmd: list[str] = ["docker", "logs", "-f"]
+        if not docker_until:
+            cmd.extend(["--tail", str(tail_n)])
         if docker_since:
             cmd.extend(["--since", docker_since])
         if docker_until:

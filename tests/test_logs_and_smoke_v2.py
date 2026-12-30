@@ -197,11 +197,56 @@ class LogsAndSmokeV2Tests(unittest.TestCase):
 
         last_cmd = cmds[-1]
         self.assertEqual(last_cmd[:2], ["docker", "logs"])
-        tail_val = int(last_cmd[last_cmd.index("--tail") + 1])
-        self.assertGreaterEqual(tail_val, 20000)
+        self.assertNotIn("--tail", last_cmd)
         self.assertEqual(last_cmd[last_cmd.index("--since") + 1], "2026-12-30T10:00:00+08:00")
         self.assertEqual(last_cmd[last_cmd.index("--until") + 1], "2026-12-30T12:00:00+08:00")
         self.assertIn("--timestamps", last_cmd)
+
+        # Without until, filtered stdout query retains wide --tail protection
+        code_no_until, pay_no_until = drv.fetch_logs(
+            "order-service",
+            "feat-log",
+            lines=2,
+            level="ERROR",
+            since="2026-12-30T10:00:00+08:00",
+        )
+        self.assertEqual(code_no_until, 200)
+        self.assertEqual(pay_no_until["logs"].splitlines(), ["line-4 ERROR second-needle", "line-6 ERROR third-needle"])
+        cmd_no_until = cmds[-1]
+        self.assertIn("--tail", cmd_no_until)
+        self.assertGreaterEqual(int(cmd_no_until[cmd_no_until.index("--tail") + 1]), 20000)
+        self.assertNotIn("--until", cmd_no_until)
+
+        # Explicit regression test: until + small lines=80 must omit --tail and slice in Python
+        window_lines = [f"window-line-{i:03d} INFO payload" for i in range(164)]
+        win_cmds: list[list[str]] = []
+
+        def _win_runner(cmd: list[str], **_kw):
+            win_cmds.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, stdout="\n".join(window_lines), stderr="")
+
+        drv_win = DockerRuntimeDriver(self.cfg, ctx.instances, ctx.store, runner=_win_runner)
+        wc, wpay = drv_win.fetch_logs(
+            "order-service",
+            "feat-log",
+            lines=80,
+            since="2026-12-30T10:00:00+08:00",
+            until="2026-12-30T10:30:00+08:00",
+        )
+        self.assertEqual(wc, 200)
+        self.assertNotIn("--tail", win_cmds[-1])
+        self.assertEqual(win_cmds[-1][win_cmds[-1].index("--until") + 1], "2026-12-30T10:30:00+08:00")
+        self.assertEqual(wpay["line_count"], 80)
+        returned_win = wpay["logs"].splitlines()
+        self.assertEqual(returned_win[0], "window-line-084 INFO payload")
+        self.assertEqual(returned_win[-1], "window-line-163 INFO payload")
+
+        # Without until and without filter, exact --tail <lines> is preserved
+        uc, _ = drv_win.fetch_logs("order-service", "feat-log", lines=80)
+        self.assertEqual(uc, 200)
+        tail_idx = win_cmds[-1].index("--tail")
+        self.assertEqual(win_cmds[-1][tail_idx : tail_idx + 2], ["--tail", "80"])
+        self.assertNotIn("--until", win_cmds[-1])
 
         # Regex match and invalid regex 400
         rc, rpay = drv.fetch_logs("order-service", "feat-log", q=r"line-[14]\s+ERROR", regex=True)
@@ -416,8 +461,10 @@ class LogsAndSmokeV2Tests(unittest.TestCase):
         ctx2 = self._new_ctx()
         self._register_instance(ctx2)
         spawned: list[subprocess.Popen] = []
+        popen_cmds: list[list[str]] = []
 
-        def _fake_popen(_cmd, **kwargs):
+        def _fake_popen(cmd, **kwargs):
+            popen_cmds.append(list(cmd))
             script = (
                 "import sys, time\n"
                 "print('INFO first-stream Bearer live-token-9999', flush=True)\n"
@@ -429,7 +476,14 @@ class LogsAndSmokeV2Tests(unittest.TestCase):
             return p
 
         drv_docker = DockerRuntimeDriver(self.cfg, ctx2.instances, ctx2.store, popen_runner=_fake_popen)
-        it = drv_docker.stream_logs("order-service", "feat-log", max_wait=10.0, heartbeat_interval=0.2, poll_interval=0.05)
+        it = drv_docker.stream_logs(
+            "order-service",
+            "feat-log",
+            lines=50,
+            max_wait=10.0,
+            heartbeat_interval=0.2,
+            poll_interval=0.05,
+        )
         first = next(it)
         self.assertEqual(first["event"], "log")
         self.assertIn("Bearer ***", first["line"])
@@ -437,6 +491,24 @@ class LogsAndSmokeV2Tests(unittest.TestCase):
         it.close()
         self.assertEqual(len(spawned), 1)
         self.assertIsNotNone(spawned[0].poll(), "child stream process must be terminated and reaped on close")
+        self.assertIn("--tail", popen_cmds[-1])
+        self.assertEqual(popen_cmds[-1][popen_cmds[-1].index("--tail") + 1], "50")
+
+        # Docker follow mode omits --tail when until is specified
+        it_until = drv_docker.stream_logs(
+            "order-service",
+            "feat-log",
+            lines=50,
+            until="2026-12-30T12:00:00+08:00",
+            max_wait=10.0,
+            heartbeat_interval=0.2,
+            poll_interval=0.05,
+        )
+        next(it_until)
+        it_until.close()
+        self.assertNotIn("--tail", popen_cmds[-1])
+        self.assertEqual(popen_cmds[-1][popen_cmds[-1].index("--until") + 1], "2026-12-30T12:00:00+08:00")
+        self.assertIsNotNone(spawned[-1].poll())
 
     def test_smoke_probe_headers_prometheus_and_verify_log(self) -> None:
         # 1. Unit checks for Prometheus parser & URI matcher
