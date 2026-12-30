@@ -23,9 +23,14 @@ from ..config import SERVICE_NAME_RE, ClusterNodeConfig, LaneBoxConfig, service_
 from ..core.artifact_gc import prune_artifacts
 from ..core.deploy_pipeline import DeployPipeline
 from ..core.lane_lifecycle import build_lane_matrix, build_lanes_summary, renew_lane_ttl
-from ..core.runtime_driver import DockerRuntimeDriver, mask_secrets
+from ..core.runtime_driver import DockerRuntimeDriver, LogStreamError, mask_secrets
 from ..core.scheduler import NodeScheduler
-from ..core.smoke_probe import TAG_SAFE_RE, run_smoke_probe
+from ..core.smoke_probe import (
+    TAG_SAFE_RE,
+    run_smoke_probe,
+    summarize_smoke_verification,
+    verify_smoke_log,
+)
 from ..core.xxl_coordinator import XxlJobCoordinator
 from ..plugins.base import AuthProvider, Identity
 from ..plugins.mq.rocketmq import RocketMqWorkbenchPlugin
@@ -159,6 +164,12 @@ def _fetch_upstream_baseline_yaml(ctx: LaneBoxContext, service: str) -> tuple[st
             val = "******" if _SENSITIVE_KEY_RE.search(k) else str(raw_v)
             merged[k] = val
     return flat_dict_to_yaml(merged), ""
+
+
+def _parse_bool_qs(qs: dict[str, list[str]], key: str, default: bool = False) -> bool:
+    if key not in qs or not qs[key]:
+        return default
+    return str(qs[key][0]).strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _resolve_backend_http_target(ctx: LaneBoxContext, service: str, tag: str) -> tuple[str, int, str]:
@@ -772,57 +783,104 @@ def create_http_server(ctx: LaneBoxContext, host: str = "127.0.0.1", port: int =
                 parts = [urllib.parse.unquote(seg).strip() for seg in path.removeprefix("/api/v1/logs/").split("/")]
                 if len(parts) == 2:
                     try:
-                        nlines = int((qs.get("lines") or ["120"])[0])
+                        nlines = int((qs.get("lines") or ["200"])[0])
                     except ValueError:
-                        nlines = 120
+                        nlines = 200
+                    try:
+                        max_bytes = int((qs.get("max_bytes") or ["65536"])[0])
+                    except ValueError:
+                        max_bytes = 65536
+                    try:
+                        context_n = int((qs.get("context") or ["0"])[0])
+                    except ValueError:
+                        context_n = 0
                     code, payload = ctx.runtime.fetch_logs(
                         parts[0],
                         parts[1],
                         lines=nlines,
                         level=(qs.get("level") or [""])[0],
                         q=(qs.get("q") or [""])[0],
+                        max_bytes=max_bytes,
+                        since=(qs.get("since") or [""])[0],
+                        until=(qs.get("until") or [""])[0],
+                        source=(qs.get("source") or ["stdout"])[0],
+                        regex=_parse_bool_qs(qs, "regex", False),
+                        context=context_n,
+                        timestamps=_parse_bool_qs(qs, "timestamps", False),
                     )
                     self._send_json(code, payload)
                     return
+                if len(parts) == 3 and parts[2] == "sources":
+                    code, payload = ctx.runtime.list_log_sources(parts[0], parts[1])
+                    self._send_json(code, payload)
+                    return
                 if len(parts) == 3 and parts[2] == "summary":
-                    code, payload = ctx.runtime.summarize_logs(parts[0], parts[1])
+                    try:
+                        nlines = int((qs.get("lines") or ["500"])[0])
+                    except ValueError:
+                        nlines = 500
+                    try:
+                        max_bytes = int((qs.get("max_bytes") or ["262144"])[0])
+                    except ValueError:
+                        max_bytes = 262144
+                    code, payload = ctx.runtime.summarize_logs(
+                        parts[0],
+                        parts[1],
+                        lines=nlines,
+                        since=(qs.get("since") or [""])[0],
+                        until=(qs.get("until") or [""])[0],
+                        source=(qs.get("source") or ["stdout"])[0],
+                        max_bytes=max_bytes,
+                    )
                     self._send_json(code, payload)
                     return
                 if len(parts) == 3 and parts[2] == "stream":
                     try:
-                        max_wait = max(0.5, min(300.0, float((qs.get("max_wait") or ["30"])[0])))
+                        max_wait = max(0.2, min(300.0, float((qs.get("max_wait") or ["30"])[0])))
                     except ValueError:
                         max_wait = 30.0
+                    try:
+                        heartbeat = max(1.0, min(60.0, float((qs.get("heartbeat") or ["15"])[0])))
+                    except ValueError:
+                        heartbeat = 15.0
                     try:
                         nlines = max(1, min(500, int((qs.get("lines") or ["100"])[0])))
                     except ValueError:
                         nlines = 100
-                    code, payload = ctx.runtime.fetch_logs(parts[0], parts[1], lines=nlines)
-                    if code >= 400:
-                        self._send_json(code, payload)
+                    try:
+                        stream_iter = ctx.runtime.stream_logs(
+                            parts[0],
+                            parts[1],
+                            lines=nlines,
+                            level=(qs.get("level") or [""])[0],
+                            q=(qs.get("q") or [""])[0],
+                            since=(qs.get("since") or [""])[0],
+                            until=(qs.get("until") or [""])[0],
+                            source=(qs.get("source") or ["stdout"])[0],
+                            regex=_parse_bool_qs(qs, "regex", False),
+                            timestamps=_parse_bool_qs(qs, "timestamps", False),
+                            max_wait=max_wait,
+                            heartbeat_interval=heartbeat,
+                        )
+                    except LogStreamError as exc:
+                        self._send_json(exc.status_code, {"error": exc.error})
                         return
                     self._send_sse_headers()
-                    seen_lines: list[str] = []
-                    deadline = time.monotonic() + max_wait
-                    while True:
-                        sc, sp = ctx.runtime.fetch_logs(parts[0], parts[1], lines=nlines)
-                        if sc < 400:
-                            cur_lines = str(sp.get("logs") or "").splitlines()
-                            if not seen_lines:
-                                new_lines = cur_lines
-                            elif len(cur_lines) >= len(seen_lines) and cur_lines[: len(seen_lines)] == seen_lines:
-                                new_lines = cur_lines[len(seen_lines):]
-                            else:
-                                new_lines = [ln for ln in cur_lines if ln not in seen_lines]
-                            for ln in new_lines:
-                                if not self._write_sse_event("log", {"line": ln}):
-                                    return
-                            seen_lines = cur_lines
-                        if time.monotonic() >= deadline:
-                            self._write_sse_event("done", {"service": parts[0], "tag": parts[1]})
-                            return
-                        time.sleep(0.3)
-                self._send_json(int(HTTPStatus.BAD_REQUEST), {"error": "expected /api/v1/logs/<service>/<tag>[/summary|stream]"})
+                    try:
+                        for event in stream_iter:
+                            ev_name = str(event.get("event") or "log")
+                            ev_data = {k: v for k, v in event.items() if k != "event"}
+                            if not self._write_sse_event(ev_name, ev_data):
+                                return
+                    finally:
+                        close_fn = getattr(stream_iter, "close", None)
+                        if callable(close_fn):
+                            close_fn()
+                    return
+                self._send_json(
+                    int(HTTPStatus.BAD_REQUEST),
+                    {"error": "expected /api/v1/logs/<service>/<tag>[/summary|stream|sources]"},
+                )
                 return
 
             if path.startswith("/api/v1/xxl/"):
@@ -1188,36 +1246,86 @@ def create_http_server(ctx: LaneBoxContext, host: str = "127.0.0.1", port: int =
                 except (TypeError, ValueError):
                     self._send_json(int(HTTPStatus.BAD_REQUEST), {"error": "invalid timeout"})
                     return
+                req_tag = str(body.get("tag") or "").strip()
+                verify_svc = str(body.get("verify_service") or "").strip()
+                verify_metrics = bool(body["verify_metrics"]) if "verify_metrics" in body else bool(verify_svc)
+                metrics_url = ""
+                if verify_svc and verify_metrics:
+                    if not SERVICE_NAME_RE.fullmatch(verify_svc):
+                        self._send_json(int(HTTPStatus.BAD_REQUEST), {"error": f"invalid verify_service: {verify_svc}"})
+                        return
+                    raw_mpath = body.get("metrics_path")
+                    if raw_mpath is not None:
+                        m_path = str(raw_mpath).strip()
+                        if (
+                            not m_path.startswith("/")
+                            or "://" in m_path
+                            or any(ch.isspace() for ch in m_path)
+                            or ".." in m_path.split("/")
+                        ):
+                            self._send_json(int(HTTPStatus.BAD_REQUEST), {"error": f"invalid metrics_path: {m_path!r}"})
+                            return
+                    else:
+                        svc_cfg = ctx.cfg.backend_services.get(verify_svc)
+                        m_path = str(getattr(svc_cfg, "metrics_path", "") or "/actuator/prometheus").strip()
+                    m_host, m_port, m_err = _resolve_backend_http_target(ctx, verify_svc, req_tag)
+                    if not m_err and m_host and m_port > 0:
+                        metrics_url = f"http://{m_host}:{m_port}{m_path}"
+
                 code, payload = run_smoke_probe(
                     ingress_base=ctx.cfg.project.smoke_ingress_base,
                     base_domain=ctx.cfg.project.base_domain,
-                    tag=str(body.get("tag") or ""),
+                    tag=req_tag,
                     path=str(body.get("path") or ""),
                     lane_header=ctx.cfg.routing.lane_header,
                     method=str(body.get("method") or "GET"),
                     req_headers=body.get("headers") if isinstance(body.get("headers"), dict) else None,
                     req_body=body.get("body"),
                     timeout=timeout_val,
+                    metrics_url=metrics_url,
                 )
-                verify_svc = str(body.get("verify_service") or "").strip()
-                if verify_svc and ctx.runtime is not None:
-                    tr_id = str(payload.get("trace_id") or "").strip()
-                    matched = ""
-                    if tr_id:
-                        lcode, lpay = ctx.runtime.fetch_logs(
-                            verify_svc,
-                            str(payload.get("tag") or ""),
-                            lines=80,
-                            q=tr_id,
-                        )
-                        if lcode < 400:
-                            matched = str(lpay.get("logs") or "")
-                    payload["log_verification"] = {
-                        "service": verify_svc,
-                        "trace_id": tr_id,
-                        "matched": bool(matched),
-                        "sample": matched[:500],
-                    }
+                if code == int(HTTPStatus.BAD_REQUEST):
+                    self._send_json(code, payload)
+                    return
+
+                log_matched = False
+                if verify_svc and ctx.runtime is not None and code < 400:
+                    try:
+                        retries_val = max(1, min(5, int(body.get("verify_log_retries") if body.get("verify_log_retries") is not None else 3)))
+                    except (TypeError, ValueError):
+                        retries_val = 3
+                    try:
+                        delay_val = max(0.0, min(2.0, float(body.get("verify_log_delay") if body.get("verify_log_delay") is not None else 0.6)))
+                    except (TypeError, ValueError):
+                        delay_val = 0.6
+                    try:
+                        v_lines = max(20, min(500, int(body.get("verify_log_lines") if body.get("verify_log_lines") is not None else 120)))
+                    except (TypeError, ValueError):
+                        v_lines = 120
+                    v_since = str(body.get("verify_log_since") or "2m").strip() or "2m"
+                    v_src_raw = str(body.get("verify_log_source") or "").strip()
+                    v_sources = [v_src_raw] if v_src_raw else None
+                    lv = verify_smoke_log(
+                        ctx.runtime,
+                        verify_svc,
+                        str(payload.get("tag") or req_tag),
+                        str(payload.get("trace_id") or "").strip(),
+                        lines=v_lines,
+                        since=v_since,
+                        sources=v_sources,
+                        retries=retries_val,
+                        retry_delay=delay_val,
+                    )
+                    log_matched = bool(lv.get("matched"))
+                    payload["log_verification"] = lv
+
+                route_verified, verification_method = summarize_smoke_verification(
+                    log_matched,
+                    payload.get("metrics_matched"),
+                )
+                payload["log_matched"] = log_matched
+                payload["route_verified"] = route_verified
+                payload["verification_method"] = verification_method
                 self._send_json(code, payload)
                 return
 
