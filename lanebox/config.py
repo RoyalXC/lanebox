@@ -65,6 +65,7 @@ class ClusterConfig:
     artifact_max_per_service: int = 6
     artifact_max_total_mb: int = 3072
     nacos_verify_soak_sec: float = 0.0
+    log_mount_targets: tuple[str, ...] = ("/app/logs", "/var/log/app", "/logs")
 
 
 @dataclass(frozen=True)
@@ -82,6 +83,9 @@ class BackendServiceConfig:
     env: tuple[tuple[str, str], ...] = ()
     volumes: tuple[str, ...] = ()
     fast_patch: bool = False
+    log_dir: str = ""
+    log_mount_target: str = ""
+    metrics_path: str = "/actuator/prometheus"
 
 
 @dataclass(frozen=True)
@@ -254,6 +258,10 @@ def validate_config_dict(raw: dict[str, Any]) -> LaneBoxConfig:
     container_prefix = str(cl_raw.get("container_prefix") or "lanebox").strip()
     if not CONTAINER_PREFIX_RE.fullmatch(container_prefix):
         raise ValueError(f"invalid cluster.container_prefix: {container_prefix!r}")
+    log_mount_targets = _as_str_list(cl_raw.get("log_mount_targets"), ("/app/logs", "/var/log/app", "/logs"))
+    for mt in log_mount_targets:
+        if not mt.startswith("/") or any(ch.isspace() for ch in mt) or ".." in mt.split("/"):
+            raise ValueError(f"invalid cluster.log_mount_targets entry: {mt!r}")
 
     nodes_out: list[ClusterNodeConfig] = []
     for n_raw in cl_raw.get("nodes") or []:
@@ -281,6 +289,7 @@ def validate_config_dict(raw: dict[str, Any]) -> LaneBoxConfig:
         artifact_max_per_service=artifact_max_per_service,
         artifact_max_total_mb=artifact_max_total_mb,
         nacos_verify_soak_sec=nacos_verify_soak_sec,
+        log_mount_targets=log_mount_targets,
     )
 
     svcs_raw = _as_dict(raw.get("services"), "services")
@@ -322,6 +331,24 @@ def validate_config_dict(raw: dict[str, Any]) -> LaneBoxConfig:
                 raise ValueError(f"invalid volume container path {parts[1]!r} for {svc_name}")
             if len(parts) == 3 and parts[2] not in {"ro", "rw"}:
                 raise ValueError(f"invalid volume mode {parts[2]!r} for {svc_name}: expected 'ro' or 'rw'")
+        log_dir = str(sd.get("log_dir") or "").strip()
+        if log_dir and (any(ch.isspace() for ch in log_dir) or ".." in Path(log_dir).parts):
+            raise ValueError(f"invalid log_dir for {svc_name}: {log_dir!r}")
+        log_mount_target = str(sd.get("log_mount_target") or "").strip()
+        if log_mount_target and (
+            not log_mount_target.startswith("/")
+            or any(ch.isspace() for ch in log_mount_target)
+            or ".." in log_mount_target.split("/")
+        ):
+            raise ValueError(f"invalid log_mount_target for {svc_name}: {log_mount_target!r}")
+        metrics_path = str(sd.get("metrics_path") or "/actuator/prometheus").strip()
+        if (
+            not metrics_path.startswith("/")
+            or "://" in metrics_path
+            or any(ch.isspace() for ch in metrics_path)
+            or ".." in metrics_path.split("/")
+        ):
+            raise ValueError(f"invalid metrics_path for {svc_name}: {metrics_path!r}")
         be_map[svc_name] = BackendServiceConfig(
             name=svc_name,
             repo_url=str(sd.get("repo_url") or "").strip(),
@@ -336,6 +363,9 @@ def validate_config_dict(raw: dict[str, Any]) -> LaneBoxConfig:
             env=tuple(env_pairs),
             volumes=vols_raw,
             fast_patch=bool(sd.get("fast_patch", False)),
+            log_dir=log_dir,
+            log_mount_target=log_mount_target,
+            metrics_path=metrics_path,
         )
 
     fe_map: dict[str, FrontendServiceConfig] = {}
