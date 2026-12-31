@@ -25,6 +25,7 @@ class ProjectConfig:
     smoke_ingress_base: str
     default_entry_path: str = "/"
     ttl_days: int = 3
+    work_dir: str = ""
 
 
 @dataclass(frozen=True)
@@ -170,6 +171,9 @@ def validate_config_dict(raw: dict[str, Any]) -> LaneBoxConfig:
         raise ValueError("project.ttl_days must be between 1 and 30")
     upstream_gw = str(proj_raw.get("upstream_gateway") or "").strip()
     smoke_base = str(proj_raw.get("smoke_ingress_base") or upstream_gw or "http://127.0.0.1:80").strip()
+    work_dir = str(proj_raw.get("work_dir") or "").strip()
+    if work_dir and (any(ch in "\r\n\x00" for ch in work_dir) or ".." in Path(work_dir).parts):
+        raise ValueError(f"invalid project.work_dir: {work_dir!r}")
     project = ProjectConfig(
         name=str(proj_raw.get("name") or "lanebox").strip(),
         base_domain=base_domain,
@@ -177,6 +181,7 @@ def validate_config_dict(raw: dict[str, Any]) -> LaneBoxConfig:
         smoke_ingress_base=smoke_base,
         default_entry_path=entry_path,
         ttl_days=ttl_days,
+        work_dir=work_dir,
     )
 
     rt_raw = _as_dict(raw.get("routing"), "routing")
